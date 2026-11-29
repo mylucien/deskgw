@@ -126,11 +126,11 @@
         <div v-if="displays.length > 1" class="p-sub">
           显示器 {{ displays.length }} 个 · 被控端在显示 {{ shownDisplayNo || currentDisplay + 1 }}
           <div class="seg seg-disp">
-            <button v-for="(d, i) in displays" :key="i" :class="{ on: displayIndex === i }"
+            <button v-for="(d, i) in displays" :key="i" :class="{ on: d.index === wantedDisplay }"
               :title="`${d.name || '屏幕 ' + (i + 1)} · ${d.width}×${d.height}`"
-              @click="switchDisplay(i)">屏 {{ i + 1 }}</button>
+              @click="switchDisplay(d)">屏 {{ i + 1 }}</button>
           </div>
-          <span v-if="switchingDisplay">正在切换到显示器 {{ displayIndex + 1 }}…</span>
+          <span v-if="switchingDisplay">正在重连到所选显示器…</span>
         </div>
       </div>
 
@@ -229,17 +229,33 @@ const hostHostname = ref('')
 // 被控端报告的显示器列表与当前显示的那一块。
 const displays = ref<DisplayInfo[]>([])
 const currentDisplay = ref(0)
-// 想看的显示器：ack 里显示的是数组下标，真正发给网关的必须是被控端的 index。
-const displayIndex = ref(0)
+// 想看的那块屏，存被控端的 index 而不是数组下标：被控端插拔过显示器后
+// index 可能不是 0..n-1 的连续值（例如 [1,3]），拿下标当编号会选错屏。
+// 必须单独存一份——切屏要重连，而重连会先清空 displays，靠数组换算必然落空。
+const wantedDisplay = ref(0)
 const switchingDisplay = ref(false)
-/**
- * 发给网关的显示器编号。
- *
- * 被控端插拔过显示器后 index 可能不再是 0..n-1 的连续值（例如 [1,3]），
- * 直接拿下标当编号会选错屏。数组里没有对应项时退回 0（被控端主屏）。
- */
+/** 发给网关的显示器编号。0 表示让被控端自己挑（老前端就是这个行为）。 */
 function displaySendIndex(): number {
-  return displays.value[displayIndex.value]?.index ?? 0
+  return wantedDisplay.value
+}
+
+/**
+ * 让「想看的那块屏」和当前这次会话对齐。
+ *
+ * hello 到达时：没选过屏就跟被控端实际在显示的那一块对齐，免得按钮高亮和
+ * 「被控端在显示 N」对不上；选过但列表里已经没有这个 index（显示器被拔了），
+ * 退回 0 并提示一句，否则会一直连到一块不存在的屏。
+ */
+function syncWantedDisplay(list: DisplayInfo[], current: number, allowHint: boolean) {
+  if (!list.length) return
+  const picked = wantedDisplay.value
+  if (!picked) {
+    wantedDisplay.value = list.some((d) => d.index === current) ? current : 0
+    return
+  }
+  if (list.some((d) => d.index === picked)) return
+  wantedDisplay.value = list.some((d) => d.index === current) ? current : 0
+  if (allowHint) setBanner('原来选的那块显示器已经不在了，已改为被控端当前显示。')
 }
 
 /** current 是被控端的 index，换算成列表里第几块（1 起）；对不上返回 0。 */
@@ -1481,6 +1497,7 @@ function onEvent(ev: HostEvent) {
     hostHostname.value = ev.hostname
     displays.value = ev.displays
     currentDisplay.value = ev.current
+    syncWantedDisplay(ev.displays, ev.current, true)
     // 被控端没声明 touch 时，面板里的「触摸」选项保持不可选。
     hostTouch.value = ev.touch
     if (inputMode.value === 'touch' && !ev.touch) {
@@ -1493,6 +1510,8 @@ function onEvent(ev: HostEvent) {
     // 被控端换了分辨率、插拔显示器、切换主屏都会发这一条。
     displays.value = ev.displays
     currentDisplay.value = ev.current
+    // 这里不改 wanted：正在看的会话不会因为列表变化而换屏，提示留到下次握手。
+    syncWantedDisplay(ev.displays, ev.current, false)
   } else if (ev.type === 'encoder') {
     encoderName.value = `${ev.name}${ev.hardware ? '（硬件）' : ''}`
   } else if (ev.type === 'cursor') {
@@ -1573,11 +1592,13 @@ function connect() {
 }
 
 /** 换显示器：协议只认握手时给的 view，改完重连一次才生效。 */
-async function switchDisplay(i: number) {
-  if (i === displayIndex.value || switchingDisplay.value) return
-  displayIndex.value = i
+async function switchDisplay(d: DisplayInfo) {
+  if (d.index === wantedDisplay.value || switchingDisplay.value) return
+  // 位置只用来写文案，必须在重连清空 displays 之前算好。
+  const pos = displays.value.findIndex((x) => x.index === d.index) + 1
+  wantedDisplay.value = d.index
   switchingDisplay.value = true
-  setBanner(`正在切换到显示器 ${i + 1}：需要重连一次会话。`)
+  setBanner(`正在切换到显示器 ${pos || d.index + 1}：需要重连一次会话。`)
   try {
     await reconnect()
   } finally {
