@@ -261,11 +261,14 @@ const MAX_AUTO_RETRY = 3
 const AUTO_RETRY_DELAYS = [1200, 2000, 3500]
 let autoRetry = 0
 let autoRetryTimer = 0
+/** 这次重试想显示的那句话：reconnect() 拆会话时会把横幅清掉，得由它重新挂上。 */
+let autoRetryNote = ''
 
 function stopAutoRetry() {
   window.clearTimeout(autoRetryTimer)
   autoRetryTimer = 0
   autoRetry = 0
+  autoRetryNote = ''
 }
 
 /** 定时器到点：上一次重连还没结束就再等一会儿，别把状态停在「连接中」。 */
@@ -275,14 +278,16 @@ function runAutoRetry() {
     autoRetryTimer = window.setTimeout(runAutoRetry, 500)
     return
   }
-  void reconnect()
+  void reconnect(autoRetryNote)
 }
 
 function scheduleAutoRetry(note: string) {
   autoRetry++
   state.value = 'connecting'
   endedReason.value = ''
-  setBanner(note)
+  autoRetryNote = note
+  // 挂到底：重连期间一直显示，连上（onReady）或最终失败（onError/onEnded）才撤。
+  setBanner(note, true)
   window.clearTimeout(autoRetryTimer)
   autoRetryTimer = window.setTimeout(runAutoRetry, AUTO_RETRY_DELAYS[Math.min(autoRetry, MAX_AUTO_RETRY) - 1])
 }
@@ -425,6 +430,8 @@ const vh = ref(window.innerHeight)
 
 let conn: PerfConnection | null = null
 let bannerTimer = 0
+// 横幅是不是「要显示到有结果为止」的那种（重连中）：它没有定时器，只靠 clearBanner 撤。
+let bannerSticky = false
 let firstFrameTimer = 0
 /** ready 之后等首帧的上限，超过就提示可能是锁屏/UAC。 */
 const FIRST_FRAME_WAIT_MS = 15_000
@@ -711,10 +718,32 @@ function setInputMode(mode: InputMode) {
   refocus()
 }
 
-function setBanner(text: string) {
+/**
+ * 顶部横幅。
+ *
+ * sticky 用于「正在自动重连」这类要一直显示到有结果的提示：它没有自动消失的
+ * 定时器，只能由 clearBanner() 撤掉。剩下的普通提示 8 秒后自己消失。
+ * 以前两种都靠定时器，而重连开始时会 shutdown() 把定时器清掉、文字却留着，
+ * 于是「连接中断，正在自动重连」就一直挂在画面上了。
+ */
+function setBanner(text: string, sticky = false) {
   banner.value = text
+  bannerSticky = sticky
   window.clearTimeout(bannerTimer)
-  bannerTimer = window.setTimeout(() => (banner.value = ''), 8000)
+  bannerTimer = 0
+  if (sticky) return
+  bannerTimer = window.setTimeout(() => {
+    banner.value = ''
+    bannerTimer = 0
+  }, 8000)
+}
+
+/** 立刻撤掉横幅：连上了、会话断了、用户主动离开时都要撤。 */
+function clearBanner() {
+  window.clearTimeout(bannerTimer)
+  bannerTimer = 0
+  bannerSticky = false
+  banner.value = ''
 }
 
 // ---- 键鼠输入 -------------------------------------------------------------
@@ -1605,7 +1634,7 @@ function onEvent(ev: HostEvent) {
     onRemoteClipboard(ev.text)
   } else if (ev.type === 'notice') {
     if (!ev.recovered && ev.text) setBanner(ev.text)
-    else if (ev.recovered) banner.value = ''
+    else if (ev.recovered) clearBanner()
   }
 }
 
@@ -1623,6 +1652,8 @@ function connect() {
       state.value = 'ready'
       // 接上了就清零：下次再断重新给三次机会，不至于一路重试到放弃。
       stopAutoRetry()
+      // 「正在自动重连」那句必须在这里撤掉：它没有自动消失的定时器。
+      clearBanner()
       // 握手用的是被控端默认画质；连上后按界面选的档位补发一次（client 会在 Worker 就绪后发）。
       conn?.sendSettings(currentQuality())
       // 触屏上不要主动聚焦输入框：没有用户手势，安卓会「聚焦了但不弹键盘」，
@@ -1651,6 +1682,9 @@ function connect() {
       errorKind.value = kind
       errorText.value = message
       state.value = 'error'
+      // 重试用完了：别让「正在自动重连」留在错误页上，已经在「连接失败」卡片里了。
+      stopAutoRetry()
+      clearBanner()
     },
     onEnded: (reason, kind) => {
       if (state.value === 'error') return
@@ -1662,6 +1696,9 @@ function connect() {
       }
       endedReason.value = reason
       state.value = 'ended'
+      // 三次都没接上、或者被控端明确结束了会话：横幅没有意义了。
+      stopAutoRetry()
+      clearBanner()
     },
     onFatal: (message) => {
       // 解码器起不来是 Worker 层的事，没有 kind；补一个，否则 hint 是空的，
@@ -1669,6 +1706,8 @@ function connect() {
       errorKind.value = 'decoderError'
       errorText.value = message
       state.value = 'error'
+      stopAutoRetry()
+      clearBanner()
     },
   }, displaySendIndex())
 }
@@ -1680,16 +1719,18 @@ async function switchDisplay(d: DisplayInfo) {
   const pos = displays.value.findIndex((x) => x.index === d.index) + 1
   wantedDisplay.value = d.index
   switchingDisplay.value = true
-  setBanner(`正在切换到显示器 ${pos || d.index + 1}：需要重连一次会话。`)
+  // 文案交给 reconnect 在拆完会话之后挂：shutdown() 会把旧横幅清掉。
   try {
-    await reconnect()
+    await reconnect(`正在切换到显示器 ${pos || d.index + 1}：需要重连一次会话。`)
   } finally {
     switchingDisplay.value = false
   }
 }
 
 function shutdown() {
-  window.clearTimeout(bannerTimer)
+  // 「正在自动重连」那种横幅要留到有结果为止；普通提示属于已经断掉的这次会话，
+  // 直接撤掉。以前这里只 clearTimeout 不清文字，重连接上以后横幅就永远留在画面上了。
+  if (!bannerSticky) clearBanner()
   window.clearTimeout(firstFrameTimer)
   firstFrameStuck.value = false
   keyboardUp.value = false
@@ -1738,6 +1779,8 @@ function hangup() {
   window.clearTimeout(autoRetryTimer)
   autoRetry = MAX_AUTO_RETRY
   shutdown()
+  // 「正在自动重连」是 sticky 的，shutdown 不会替它撤，这里必须自己撤。
+  clearBanner()
   state.value = 'ended'
   endedReason.value = '已主动断开。'
 }
@@ -1746,6 +1789,7 @@ function leave() {
   window.clearTimeout(autoRetryTimer)
   autoRetry = MAX_AUTO_RETRY
   shutdown()
+  clearBanner()
   closePerf()
   router.push({ name: 'hosts' })
 }
@@ -1757,7 +1801,9 @@ function manualReconnect() {
 }
 
 // 重连要换一张新票据：旧票据一次性，失败的那次已经用掉了。和 RDP 模式一致。
-async function reconnect() {
+// note 是这次重连要显示在横幅上的话（切显示器、自动重连），必须在 shutdown()
+// 清完旧横幅之后再挂，否则刚一挂上就被清掉。
+async function reconnect(note = '') {
   const cur = perfSession.current
   if (reconnecting.value || !cur) return
   reconnecting.value = true
@@ -1776,6 +1822,7 @@ async function reconnect() {
     decQueue: 0, decodeLag: 0, capKbps: 0, backlogMs: 0,
   })
   state.value = 'connecting'
+  if (note) setBanner(note, true)
   try {
     const t = await post<{ session_id: number; ws_path: string }>('/perf/ticket', { host_id: cur.hostId })
     // 等待期间用户可能已经离开页面。
@@ -1795,6 +1842,8 @@ async function reconnect() {
     errorKind.value = code
     errorText.value = '重连失败：' + (e?.message || '无法签发票据')
     state.value = 'error'
+    stopAutoRetry()
+    clearBanner()
   } finally {
     reconnecting.value = false
   }

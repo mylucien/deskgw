@@ -326,6 +326,10 @@ WARN，属于正常收尾（我们主动取消流），不影响后续会话。
   `adaptive=true` 固定开，codec 固定 H.264，记在 `deskgw.perfQuality`。
 - 画面在 Worker 里解成 `VideoFrame` 后转移给主线程，主线程画到 canvas 上并
   立即 `close()`；主线程不接触密钥。
+- 画布按帧的**原始尺寸**设 `width/height`，显示大小交给 CSS（`auto` +
+  `max-width/max-height:100%`）：控制端用 2K 屏看 1080p 会话时画面是 1:1 居中
+  （可能带黑边），不会重采样放大。本地分辨率因此不改变码率、带宽与每帧的解码
+  像素量；万一要铺满，放大也是合成器插值，主线程还是一次 `drawImage`。
 - 只解 H.264（Annex-B）。codec 字符串从关键帧里第一段 SPS 的前三个字节拼出来，
   H.265/AV1 只提示不支持。
 - 光标分两条消息：`Cursor`（可见性 + 当前形状引用，控制通道）与 `CursorImage`
