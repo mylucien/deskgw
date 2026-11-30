@@ -26,6 +26,11 @@ type Config struct {
 	PerfCert        string
 	PerfKey         string
 	PerfIdentity    string
+	// PerfWT* 是浏览器侧 WebTransport 验证端点的一组参数：独立的 UDP 端口与
+	// 一张 13 天有效期的 ECDSA 证书（浏览器要求 ≤ 14 天且只认 ECDSA）。
+	PerfWTListen string
+	PerfWTCert   string
+	PerfWTKey    string
 }
 
 // Load 读取环境变量，未设置时使用默认值。
@@ -45,6 +50,9 @@ func Load() Config {
 		PerfCert:        env("DESKGW_PERF_CERT", ""),
 		PerfKey:         env("DESKGW_PERF_KEY", ""),
 		PerfIdentity:    env("DESKGW_PERF_IDENTITY", ""),
+		PerfWTListen:    env("DESKGW_PERF_WT_LISTEN", "0.0.0.0:4434"),
+		PerfWTCert:      env("DESKGW_PERF_WT_CERT", ""),
+		PerfWTKey:       env("DESKGW_PERF_WT_KEY", ""),
 	}
 	names := os.Getenv("DESKGW_CERT_NAMES")
 	if names == "" {
@@ -67,6 +75,11 @@ func Load() Config {
 	}
 	if c.PerfIdentity == "" {
 		c.PerfIdentity = c.DataDir + "/perf_identity"
+	}
+	// 这张会自己轮换（13 天），所以不能和被控端固定指纹的那张共用。
+	if c.PerfWTCert == "" || c.PerfWTKey == "" {
+		c.PerfWTCert = c.DataDir + "/perf_wt.crt"
+		c.PerfWTKey = c.DataDir + "/perf_wt.key"
 	}
 	if p := os.Getenv("DESKGW_DB"); p != "" {
 		c.DBPath = p
