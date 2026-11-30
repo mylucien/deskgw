@@ -51,12 +51,12 @@
         <div class="overlay-card">
           <template v-if="!perfSession.current">
             <h3>没有待连接的会话</h3>
-            <p class="muted">请从主机列表点「性能模式」重新进入。</p>
+            <p class="muted">请从主机列表重新进入性能模式。</p>
             <button @click="leave">返回主机列表</button>
           </template>
           <template v-else-if="state === 'connecting'">
             <h3>正在建立端到端会话</h3>
-            <p class="muted">握手、派生密钥、等待被控端的第一帧画面…</p>
+            <p class="muted">正在完成握手与密钥派生，等待被控端首帧。</p>
           </template>
           <template v-else-if="state === 'error'">
             <h3>连接失败</h3>
@@ -69,18 +69,18 @@
           </template>
           <template v-else-if="state === 'ended'">
             <h3>会话已结束</h3>
-            <p class="muted">{{ endedReason || '被控端或网关结束了这次会话。' }}</p>
+            <p class="muted">{{ endedReason || '会话已由被控端或网关终止。' }}</p>
             <button class="primary" :disabled="reconnecting" @click="manualReconnect">
               {{ reconnecting ? '重连中…' : '重新连接' }}
             </button>
             <button @click="leave">返回主机列表</button>
           </template>
           <template v-else>
-            <h3>已连接，正在等画面</h3>
+            <h3>已连接，等待首帧</h3>
             <p class="muted">{{ waitingText }}</p>
             <p v-if="encoderName" class="muted small">编码器：{{ encoderName }}</p>
             <p v-if="firstFrameStuck" class="muted small">
-              被控端可能锁屏、正在等 UAC 授权，或者画面采集没有启动。可以先断开重连。
+              首帧未到达：被控端可能处于锁屏、等待 UAC 授权或采集未启动状态；可尝试断开重连。
             </p>
           </template>
         </div>
@@ -117,25 +117,25 @@
         <div v-if="ready">安全码 <b>{{ ready.safety }}</b></div>
         <div v-if="state === 'ready' && hasFrame">
           {{ resLabel }} · {{ stats.fps }} fps · {{ rateLabel }} · RTT {{ stats.rtt }} ms
-          <span v-if="stats.dropRate">· 丢 {{ stats.dropRate }}/s</span>
+          <span v-if="stats.dropRate">· 丢包 {{ stats.dropRate }}/s</span>
           <span v-if="stats.errors">· 解码错误 {{ stats.errors }}</span>
           <!-- 卡的时候靠这三个数定位：网关积压=路由器队列，解码队列=这一侧
                跟不上，码率下降=自适应已经介入。没有它们只能靠猜。 -->
           <span v-if="stats.backlogMs && stats.backlogMs >= 50"
-            title="路由器写队列里堆着的画面换算成的时长。持续上涨说明链路或浏览器消费不过来。"
+            title="网关写队列中积压画面折算的时长；持续上升表明链路或浏览器消费能力不足。"
             class="p-warn">· 网关积压 {{ stats.backlogMs }}ms</span>
           <span v-if="stats.decQueue && stats.decQueue > 2"
-            title="解码器里还没解完的帧数。大于 3 时会主动丢到下一个关键帧。"
+            title="解码器待解帧数；大于 3 时丢弃至下一个关键帧。"
             class="p-warn">· 解码队列 {{ stats.decQueue }}</span>
           <span v-if="cappedKbps"
-            title="RTT 持续高于基线后自动下调的码率，之后会缓慢回升。"
-            class="p-warn">· 码率降到 {{ cappedKbps }}k</span>
+            title="RTT 持续高于基线时自动下调的目标码率，链路恢复后缓慢回升。"
+            class="p-warn">· 码率降至 {{ cappedKbps }}k</span>
         </div>
         <div v-if="hostHostname" class="p-sub">被控端：{{ hostHostname }}</div>
         <!-- 三段延迟：卡的时候能直接看出慢在哪一段——链路排队、解码跟不上、
              还是出帧被缓冲拖住。RTT 只反映一个来回，替代不了这条。 -->
         <div v-if="state === 'ready' && hasFrame && stats.lat && stats.lat.capture" class="p-sub">
-          延迟 采集→到达 {{ stats.lat.capture }}ms · 到达→解码 {{ stats.lat.decode }}ms ·
+          延迟：采集→到达 {{ stats.lat.capture }}ms · 到达→解码 {{ stats.lat.decode }}ms ·
           解码→上屏 {{ stats.lat.present }}ms
           <span v-if="stats.smoothMs" class="p-warn">· 平滑缓冲 {{ stats.smoothMs }}ms</span>
         </div>
@@ -146,13 +146,13 @@
              里给一次，所以选屏靠重连生效。这里给出可点的入口，别让人以为
              画面是坏的。 -->
         <div v-if="displays.length > 1" class="p-sub">
-          显示器 {{ displays.length }} 个 · 被控端在显示 {{ shownDisplayNo || currentDisplay + 1 }}
+          显示器 {{ displays.length }} 台 · 被控端当前显示 {{ shownDisplayNo || currentDisplay + 1 }}
           <div class="seg seg-disp">
             <button v-for="(d, i) in displays" :key="i" :class="{ on: d.index === wantedDisplay }"
               :title="`${d.name || '屏幕 ' + (i + 1)} · ${d.width}×${d.height}`"
               @click="switchDisplay(d)">屏 {{ i + 1 }}</button>
           </div>
-          <span v-if="switchingDisplay">正在重连到所选显示器…</span>
+          <span v-if="switchingDisplay">正在切换至所选显示器…</span>
         </div>
       </div>
 
@@ -168,28 +168,28 @@
              静态办公看不出差别，动态画面在 WiFi 下才有感。 -->
         <div class="p-div">流畅度</div>
         <div class="seg">
-          <button :class="{ on: jitter === 'low' }" title="解出来就画，延迟最低"
+          <button :class="{ on: jitter === 'low' }" title="解码后立即上屏，延迟最低"
             @click="setJitter('low')">低延迟</button>
-          <button :class="{ on: jitter === 'smooth' }" title="按采集时间匀速出帧，多约 2 帧延迟，画面更平稳"
+          <button :class="{ on: jitter === 'smooth' }" title="按采集时间匀速出帧，约增加 2 帧延迟，画面更平稳"
             @click="setJitter('smooth')">平滑</button>
         </div>
         <p class="p-note">
           {{ jitter === 'smooth'
-            ? '按采集时间匀速出帧：WiFi 下画面更稳，代价是多 30–80ms 延迟。'
-            : '解出来就画：延迟最低。画面一顿一顿时切「平滑」。' }}
+            ? '按采集时间匀速出帧：无线网络下更平稳，代价为增加 30–80ms 延迟。'
+            : '解码后立即上屏：延迟最低；画面不连续时改用「平滑」。' }}
         </p>
 
-        <div class="p-div">画面显示</div>
+        <div class="p-div">画面适配</div>
         <div class="seg">
-          <button :class="{ on: fitMode === 'actual' }" title="按原始像素显示：2K 屏看 1080p 会居中留黑边，但字最清楚"
+          <button :class="{ on: fitMode === 'actual' }" title="按原始像素 1:1 显示；屏幕大于画面时居中留黑边，文字最清晰"
             @click="setFit('actual')">原始像素</button>
-          <button :class="{ on: fitMode === 'fit' }" title="等比放大铺满画面区，字会略糊"
+          <button :class="{ on: fitMode === 'fit' }" title="等比放大铺满显示区，文字经插值后略模糊"
             @click="setFit('fit')">适应窗口</button>
         </div>
         <p class="p-note">
           {{ fitMode === 'fit'
-            ? '等比放大铺满窗口：字形是插值出来的，比原始像素糊一些。'
-            : '按原始像素显示：不重采样，最清楚；屏比画面大时四周留黑边。' }}
+            ? '等比放大铺满显示区：文字经插值渲染，清晰度低于原始像素。'
+            : '按原始像素 1:1 显示：不做重采样，清晰度最高；屏幕大于画面时四周留黑边。' }}
         </p>
 
         <div class="p-div">按键模式</div>
@@ -197,15 +197,15 @@
           <button :class="{ on: keyMode === 'text' }" @click="setKeyMode('text')">文本</button>
           <button :class="{ on: keyMode === 'physical' }" @click="setKeyMode('physical')">物理键</button>
         </div>
-        <p v-if="keyMode === 'physical'" class="p-note">按键全部按扫描码发送；中文输入法不可用</p>
+        <p v-if="keyMode === 'physical'" class="p-note">按键以扫描码发送；不支持中文输入法。</p>
 
         <div class="p-div">输入方式</div>
         <div class="seg">
           <button :class="{ on: inputMode === 'pointer' }" @click="setInputMode('pointer')">指针</button>
           <button :class="{ on: inputMode === 'touch' }" :disabled="!hostTouch"
-            :title="hostTouch ? '' : '被控端没有声明支持多点触摸'" @click="setInputMode('touch')">触摸</button>
+            :title="hostTouch ? '' : '被控端未声明支持多点触摸'" @click="setInputMode('touch')">触摸</button>
         </div>
-        <p v-if="!hostTouch" class="p-note">被控端不支持触摸，可使用指针</p>
+        <p v-if="!hostTouch" class="p-note">被控端未声明多点触摸支持，可改用指针模式。</p>
       </template>
 
       <!-- 全屏与软键盘是「看和输」两个最常用的动作，放在面板里而不是画面上，
@@ -216,17 +216,17 @@
           {{ isFullscreen ? '退出全屏' : '全屏' }}
         </button>
         <button v-if="touchDevice" :class="{ on: keyboardUp }" :disabled="state !== 'ready'"
-          :title="keyMode === 'physical' ? '物理键模式不发送输入法内容' : '弹出系统输入法'"
+          :title="keyMode === 'physical' ? '物理键模式不发送输入法内容' : '唤起系统输入法'"
           @click="toggleKeyboard">{{ keyboardUp ? '收起键盘' : '键盘' }}</button>
       </div>
       <p v-if="touchDevice && keyMode === 'text'" class="p-note">
-        手机/平板点画面不会自动弹键盘：要打字时点上面的「键盘」。
+        触屏设备点击画面不会唤起输入法；需要输入时请使用上方「键盘」按钮。
       </p>
       <!-- UAC 是黑屏时最容易被当成「画面坏了」的一处，而且黑屏期间不报错也断不了线：
            被控端得是系统服务安装才打得开安全桌面，这里直接把前提写在面板里。 -->
       <p v-if="state === 'ready'" class="p-note">
-        看不到 UAC 授权框或锁屏？被控端要按「为所有用户安装」装成系统服务；
-        仅为我安装、便携版这时只有黑屏。
+        UAC 授权框或锁屏不可见时：被控端须以「为所有用户安装」方式安装为系统服务；
+        「仅为我安装」与便携版在该状态下仅显示黑屏。
       </p>
 
       <!-- 顶栏隐藏后，导航与账号入口都在这儿。 -->
@@ -237,7 +237,7 @@
         </button>
       </div>
       <p class="p-note">
-        {{ wtText || '查一下这台浏览器能否直接连网关的 HTTP/3 端点：数据报能不能往返、双向流能不能通。不影响当前会话。' }}
+        {{ wtText || '检测浏览器能否直连网关的 HTTP/3 端点（数据报往返、双向流回显），不影响当前会话。' }}
       </p>
 
       <div class="p-div">账号</div>
@@ -362,7 +362,7 @@ function syncWantedDisplay(list: DisplayInfo[], current: number, allowHint: bool
   }
   if (list.some((d) => d.index === picked)) return
   wantedDisplay.value = list.some((d) => d.index === current) ? current : 0
-  if (allowHint) setBanner('原来选的那块显示器已经不在了，已改为被控端当前显示。')
+  if (allowHint) setBanner('原所选显示器已不存在，已切换至被控端当前显示器。')
 }
 
 /** current 是被控端的 index，换算成列表里第几块（1 起）；对不上返回 0。 */
@@ -379,8 +379,8 @@ const firstFrameStuck = ref(false)
 const decodeSoft = ref(false)
 const decodeSlow = ref(false)
 const decodeHint = computed(() => {
-  if (decodeSoft.value) return '这台设备只能用软件解码：画质切到「流畅」（720p）会明显顺畅。'
-  if (decodeSlow.value) return '解码跟不上当前画质：切到「流畅」或改用普通模式会更顺。'
+  if (decodeSoft.value) return '当前设备仅支持软件解码；建议将画质调整为「流畅」（720p）。'
+  if (decodeSlow.value) return '解码性能不足以支撑当前画质；建议降至「流畅」或改用普通模式。'
   return ''
 })
 const frameSize = reactive({ w: 0, h: 0 })
@@ -508,7 +508,7 @@ interface Preset {
 }
 const qualityPresets: Preset[] = [
   { key: 'smooth', label: '流畅', desc: '弱网优先', fps: 30, maxShort: 720 },
-  { key: 'balanced', label: '均衡', desc: '默认', fps: 30, maxShort: 1080 },
+  { key: 'balanced', label: '均衡', desc: '默认推荐', fps: 30, maxShort: 1080 },
   { key: 'sharp', label: '清晰', desc: '原分辨率、高帧率', fps: 60, maxShort: 0 },
 ]
 const quality = ref<QualityKey>(saved('deskgw.perfQuality', ['smooth', 'balanced', 'sharp'] as const, 'balanced'))
@@ -533,8 +533,8 @@ function presetKbps(p: Preset): number {
 }
 
 function presetTip(p: Preset): string {
-  const short = p.maxShort ? `短边 ${p.maxShort}` : '原分辨率'
-  return `${p.desc}：${p.fps} 帧 / ${short} / ${(presetKbps(p) / 1000).toFixed(1)} Mbps`
+  const short = p.maxShort ? `短边 ${p.maxShort}p` : '原分辨率'
+  return `${p.desc} · ${p.fps} fps · ${short} · ${(presetKbps(p) / 1000).toFixed(1)} Mbps`
 }
 
 const qualityNote = computed(() => {
@@ -565,7 +565,7 @@ const wtText = ref('')
 async function testWT() {
   if (wtBusy.value) return
   wtBusy.value = true
-  wtText.value = '正在连接 WebTransport…'
+  wtText.value = '正在检测 WebTransport 端点…'
   try {
     const r = await probeWebTransport(location.hostname)
     if (r.ok) {
@@ -595,9 +595,9 @@ function currentQuality(): QualitySettings {
   return { fps: p.fps, bitrateKbps: presetKbps(p), maxShort: p.maxShort, adaptive: true, codec: 0 }
 }
 const inputHint = computed(() =>
-  inputMode.value === 'touch' ? '手指触摸画面操作被控端' :
-    keyMode.value === 'physical' ? '点击画面后直接操作，按键按物理键发送' :
-      '点击画面后可直接用键盘和鼠标操作，支持中文输入法',
+  inputMode.value === 'touch' ? '触摸画面以操作被控端' :
+    keyMode.value === 'physical' ? '点击画面后可直接操作，按键以物理键发送' :
+      '点击画面后可使用键盘与鼠标操作，支持中文输入法',
 )
 
 // ---- 悬浮按钮（照普通模式的可拖动面板） ---------------------------------
@@ -639,24 +639,24 @@ let firstFrameTimer = 0
 const FIRST_FRAME_WAIT_MS = 15_000
 
 const hints: Record<string, string> = {
-  codeNotFound: '主机与票据对不上：返回主机列表重新进入。',
-  hostOffline: '被控端不在线：确认 Airhand 正在运行，且已连上这台网关。',
-  notApproved: '这台被控端还没在后台批准：到「性能模式」待批准列表里点批准。',
-  hostBusy: '这台被控端已经有会话了，先结束那一个再试。',
-  pairingRequired: '被控端的 config.toml 里没有这台网关的控制端公钥，补上 [[paired]] 后重启 Airhand。',
-  hostKeyChanged: '被控端换了身份密钥（重装或换机），到后台的待批准列表里重新批准一次即可。',
-  incompatible: '两端的会话版本不一致，升级到同一版本。',
-  limit: '网关的并发名额满了，稍后再试或调高后台的限额。',
-  disabled: '性能模式没有启用，检查网关的 perf.enabled。',
-  serverError: '网关连不上被控端（拨号超时或链路中断），稍后重试；持续失败请看网关日志。',
-  decoderError: '浏览器解不开这路画面：需要支持 WebCodecs 的 Chrome/Edge（较新版本），或用普通 RDP 模式。',
-  connectFailed: '连接没有建立：票据一次性有效，网关也可能拒绝了升级。点「重新连接」换一张票据再试。',
+  codeNotFound: '主机与票据不匹配：请返回主机列表重新进入。',
+  hostOffline: '被控端离线：请确认 Airhand 正在运行且已连接本网关。',
+  notApproved: '该被控端尚未在后台批准：请在「性能模式」待批准列表中批准。',
+  hostBusy: '该被控端已有进行中的会话，请先结束后重试。',
+  pairingRequired: '被控端 config.toml 中缺少该网关的控制端公钥：补充 [[paired]] 后重启 Airhand。',
+  hostKeyChanged: '被控端身份密钥已变更（重装或更换设备），请在后台待批准列表中重新批准。',
+  incompatible: '两端会话版本不一致，请升级至同一版本。',
+  limit: '网关并发名额已满，请稍后重试或调高后台限额。',
+  disabled: '性能模式未启用，请检查网关配置 perf.enabled。',
+  serverError: '网关无法连上被控端（拨号超时或链路中断），请稍后重试；持续失败请查看网关日志。',
+  decoderError: '浏览器无法解码该画面：需要较新版本 Chrome/Edge（支持 WebCodecs），或改用普通 RDP 模式。',
+  connectFailed: '连接未建立：票据仅一次性有效，网关也可能拒绝升级请求。请点击「重新连接」获取新票据重试。',
 }
 const hint = computed(() => hints[errorKind.value] || '')
 const resLabel = computed(() => (frameSize.w ? `${frameSize.w}×${frameSize.h}` : '—'))
 const rateLabel = computed(() => (stats.kbps >= 1000 ? (stats.kbps / 1000).toFixed(1) + ' Mbps' : stats.kbps + ' kbps'))
 const waitingText = computed(() =>
-  ready.value ? '握手已完成，正在等被控端的第一个关键帧。' : '正在等待网关的 ready。',
+  ready.value ? '握手已完成，等待被控端首个关键帧。' : '等待网关就绪（ready）。',
 )
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v))
@@ -729,7 +729,7 @@ const immersive = ref(false)
 const nativeFullscreen = ref(false)
 const isFullscreen = computed(() => immersive.value || nativeFullscreen.value)
 const fullscreenTip = computed(() =>
-  isFullscreen.value ? '退出全屏' : '铺满整个屏幕，把浏览器界面收起来',
+  isFullscreen.value ? '退出全屏' : '铺满屏幕并隐藏浏览器界面',
 )
 
 /** 全屏切换会改画布尺寸，虚拟光标与悬浮按钮的位置都得重算。 */
@@ -742,7 +742,7 @@ function enterImmersive() {
   afterFullscreen()
   // 说清楚为什么没进真正的全屏，免得以为按钮坏了。
   if (!document.fullscreenElement) {
-    setBanner('这台浏览器不支持原生全屏，已铺满整个页面；要真全屏请「添加到主屏幕」后再打开。')
+    setBanner('浏览器不支持原生全屏，已改为铺满页面；如需系统级全屏，请先「添加到主屏幕」再打开。')
   }
 }
 
@@ -812,7 +812,7 @@ function onImeFocus() {
 function showKeyboard() {
   if (state.value !== 'ready') return
   if (keyMode.value === 'physical') {
-    setBanner('物理键模式不发送输入法内容，先切到「文本」再弹键盘。')
+    setBanner('物理键模式不发送输入法内容，请切换至「文本」模式后再唤起键盘。')
     return
   }
   focusIme()
@@ -1735,7 +1735,7 @@ async function pasteFromClipboard() {
   if (state.value !== 'ready') return
   const read = navigator.clipboard?.readText?.bind(navigator.clipboard)
   if (!read) {
-    setBanner('这个浏览器不支持读取剪贴板，请切到「文本」模式再按 Ctrl+V。')
+    setBanner('浏览器不支持读取剪贴板，请切换至「文本」模式后重试 Ctrl+V。')
     return
   }
   try {
@@ -1746,7 +1746,7 @@ async function pasteFromClipboard() {
     }
   } catch {
     // 多半是权限被拒（或页面不在安全上下文）。别静默失败，否则又像「按了没反应」。
-    setBanner('浏览器拒绝了剪贴板权限：在地址栏的权限图标里允许「读取剪贴板」后重按 Ctrl+V，或切到「文本」模式粘贴。')
+    setBanner('剪贴板权限被拒绝：请在地址栏权限设置中允许「读取剪贴板」后重试 Ctrl+V，或改用「文本」模式粘贴。')
   }
 }
 
@@ -1973,7 +1973,7 @@ function connect() {
       // 链路自己断的：多半是被控端那边正在重连（解锁、切桌面、进程重启）。
       // 给它一点时间，自动接上，别让用户看到一次「结束后要手动重连」。
       if (kind === 'lost' && autoRetry < MAX_AUTO_RETRY && perfSession.current) {
-        scheduleAutoRetry(`连接中断，正在自动重连${autoRetry > 0 ? `（第 ${autoRetry + 1} 次）` : ''}…`)
+        scheduleAutoRetry(`连接已中断，正在自动重连${autoRetry > 0 ? `（第 ${autoRetry + 1} 次）` : ''}…`)
         return
       }
       endedReason.value = reason
@@ -1996,7 +1996,7 @@ function connect() {
       // 它会直接抛异常（黑屏）。标记一下不再转交画布，换一块新的重连，
       // 后面一律走「Worker 转帧、主线程画」。
       offscreenBroken = true
-      setBanner('这块画布在 Worker 里用不了，改为主线程绘制后重连…', true)
+      setBanner('该画布无法在 Worker 中使用，已改为主线程绘制并重连…', true)
       void reconnect()
     },
   }, displaySendIndex(), offscreenBroken ? null : canvas.value, jitter.value === 'smooth')

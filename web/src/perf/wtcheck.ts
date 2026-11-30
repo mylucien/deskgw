@@ -57,13 +57,13 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
 export async function probeWebTransport(host: string): Promise<WTProbe> {
   const Ctor = (globalThis as any).WebTransport
   if (typeof Ctor !== 'function') {
-    return { ok: false, error: '这个浏览器不支持 WebTransport（iOS 26.3 及更早、旧版 Firefox 都没有）' }
+    return { ok: false, error: '浏览器未实现该协议（iOS 26.3 及更早版本、旧版 Firefox 均不支持）' }
   }
   let info: WTHashes
   try {
     info = await get<WTHashes>('/perf/wt-hashes')
   } catch (e: any) {
-    return { ok: false, error: '取证书哈希失败：' + (e?.message || '请求出错') }
+    return { ok: false, error: '获取证书哈希失败：' + (e?.message || '请求异常') }
   }
   if (!info.enabled || !info.port || !info.hashes?.length) {
     return {
@@ -79,7 +79,7 @@ export async function probeWebTransport(host: string): Promise<WTProbe> {
   try {
     wt = new Ctor(url, { serverCertificateHashes: [{ algorithm: 'sha-256', value: fromBase64(h.value) }] })
   } catch (e: any) {
-    return { ok: false, error: '创建 WebTransport 失败：' + (e?.message || String(e)) }
+    return { ok: false, error: '创建 WebTransport 会话失败：' + (e?.message || String(e)) }
   }
 
   try {
@@ -87,7 +87,7 @@ export async function probeWebTransport(host: string): Promise<WTProbe> {
     await withTimeout(wt.ready as Promise<void>, 8000, '建立会话')
   } catch (e: any) {
     try { wt.close() } catch { /* 已经关了 */ }
-    return { ok: false, error: '握手失败：' + (e?.message || String(e)) }
+    return { ok: false, error: '握手未完成：' + (e?.message || String(e)) }
   }
 
   let rtt: number | undefined
