@@ -61,7 +61,7 @@
             <h3>连接失败</h3>
             <p class="error">{{ errorText }}</p>
             <p v-if="hint" class="muted small">{{ hint }}</p>
-            <button class="primary" :disabled="reconnecting" @click="reconnect">
+            <button class="primary" :disabled="reconnecting" @click="manualReconnect">
               {{ reconnecting ? '重连中…' : '重新连接' }}
             </button>
             <button @click="leave">返回主机列表</button>
@@ -69,7 +69,7 @@
           <template v-else-if="state === 'ended'">
             <h3>会话已结束</h3>
             <p class="muted">{{ endedReason || '被控端或网关结束了这次会话。' }}</p>
-            <button class="primary" :disabled="reconnecting" @click="reconnect">
+            <button class="primary" :disabled="reconnecting" @click="manualReconnect">
               {{ reconnecting ? '重连中…' : '重新连接' }}
             </button>
             <button @click="leave">返回主机列表</button>
@@ -245,6 +245,47 @@ const currentDisplay = ref(0)
 // 必须单独存一份——切屏要重连，而重连会先清空 displays，靠数组换算必然落空。
 const wantedDisplay = ref(0)
 const switchingDisplay = ref(false)
+
+/**
+ * 链路中断后自动重连。
+ *
+ * 被控端解锁、从锁屏回到桌面时，它自己的信号链路会重连（airhand 在桌面切换
+ * 后重建连接），网关这边就是一次「控制通道断开」。以前这种情况要用户自己点
+ * 「重新连接」——解锁后刚进去就断一下，看上去像毛病。断的是链路而不是会话
+ * 本身，等一两秒重连通常就能接上，所以这里自动重试几次。
+ *
+ * 只有 kind === 'lost' 才重连：被控端踢人、换控制码这类明确结束重连也没用。
+ */
+const MAX_AUTO_RETRY = 3
+/** 第 n 次自动重连前等多久：被控端自己的重连大约要一秒，太急会撞上「暂时离线」。 */
+const AUTO_RETRY_DELAYS = [1200, 2000, 3500]
+let autoRetry = 0
+let autoRetryTimer = 0
+
+function stopAutoRetry() {
+  window.clearTimeout(autoRetryTimer)
+  autoRetryTimer = 0
+  autoRetry = 0
+}
+
+/** 定时器到点：上一次重连还没结束就再等一会儿，别把状态停在「连接中」。 */
+function runAutoRetry() {
+  if (!perfSession.current) return
+  if (reconnecting.value) {
+    autoRetryTimer = window.setTimeout(runAutoRetry, 500)
+    return
+  }
+  void reconnect()
+}
+
+function scheduleAutoRetry(note: string) {
+  autoRetry++
+  state.value = 'connecting'
+  endedReason.value = ''
+  setBanner(note)
+  window.clearTimeout(autoRetryTimer)
+  autoRetryTimer = window.setTimeout(runAutoRetry, AUTO_RETRY_DELAYS[Math.min(autoRetry, MAX_AUTO_RETRY) - 1])
+}
 /** 发给网关的显示器编号。0 表示让被控端自己挑（老前端就是这个行为）。 */
 function displaySendIndex(): number {
   return wantedDisplay.value
@@ -1580,6 +1621,8 @@ function connect() {
     onReady: (r) => {
       ready.value = r
       state.value = 'ready'
+      // 接上了就清零：下次再断重新给三次机会，不至于一路重试到放弃。
+      stopAutoRetry()
       // 握手用的是被控端默认画质；连上后按界面选的档位补发一次（client 会在 Worker 就绪后发）。
       conn?.sendSettings(currentQuality())
       // 触屏上不要主动聚焦输入框：没有用户手势，安卓会「聚焦了但不弹键盘」，
@@ -1599,12 +1642,24 @@ function connect() {
     // 网关只在写队列开始堆积时报这个数，平时不触发。
     onBacklog: (ms) => { stats.backlogMs = ms },
     onError: (kind, message) => {
+      // 自动重连途中被控端还没回来（它正在重建连接）：再等一轮，别把用户直接
+      // 甩到错误页——这正是「解锁后进去就断」的那一两秒。
+      if (kind === 'hostOffline' && autoRetry > 0 && autoRetry < MAX_AUTO_RETRY) {
+        scheduleAutoRetry(`被控端正在重连，稍候再试（第 ${autoRetry + 1} 次）…`)
+        return
+      }
       errorKind.value = kind
       errorText.value = message
       state.value = 'error'
     },
-    onEnded: (reason) => {
+    onEnded: (reason, kind) => {
       if (state.value === 'error') return
+      // 链路自己断的：多半是被控端那边正在重连（解锁、切桌面、进程重启）。
+      // 给它一点时间，自动接上，别让用户看到一次「结束后要手动重连」。
+      if (kind === 'lost' && autoRetry < MAX_AUTO_RETRY && perfSession.current) {
+        scheduleAutoRetry(`连接中断，正在自动重连${autoRetry > 0 ? `（第 ${autoRetry + 1} 次）` : ''}…`)
+        return
+      }
       endedReason.value = reason
       state.value = 'ended'
     },
@@ -1679,15 +1734,26 @@ function shutdown() {
 }
 
 function hangup() {
+  // 主动断开：不能再让上一个定时器把会话又接回来。
+  window.clearTimeout(autoRetryTimer)
+  autoRetry = MAX_AUTO_RETRY
   shutdown()
   state.value = 'ended'
   endedReason.value = '已主动断开。'
 }
 
 function leave() {
+  window.clearTimeout(autoRetryTimer)
+  autoRetry = MAX_AUTO_RETRY
   shutdown()
   closePerf()
   router.push({ name: 'hosts' })
+}
+
+/** 用户点「重新连接」：重新给三次自动重连机会，不然一次断线之后就再也不自动接了。 */
+function manualReconnect() {
+  stopAutoRetry()
+  void reconnect()
 }
 
 // 重连要换一张新票据：旧票据一次性，失败的那次已经用掉了。和 RDP 模式一致。
@@ -1718,9 +1784,15 @@ async function reconnect() {
     perfSession.current.wsPath = t.ws_path
     connect()
   } catch (e: any) {
+    const code = typeof e?.code === 'string' ? e.code : 'serverError'
+    // 票据接口也会先撞上「被控端暂时离线」（它还在重连）：接着等，别报错。
+    if (code === 'hostOffline' && autoRetry > 0 && autoRetry < MAX_AUTO_RETRY) {
+      scheduleAutoRetry(`被控端正在重连，稍候再试（第 ${autoRetry + 1} 次）…`)
+      return
+    }
     // 票据接口的错误码与 ws 的 error.kind 是同一套，直接拿来选提示文案，
     // 否则 limit / disabled 这些写好的提示永远走不到。
-    errorKind.value = typeof e?.code === 'string' ? e.code : 'serverError'
+    errorKind.value = code
     errorText.value = '重连失败：' + (e?.message || '无法签发票据')
     state.value = 'error'
   } finally {
@@ -1753,6 +1825,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  // 页面走了就别再自动重连：定时器会在组件销毁后再去签票据。
+  window.clearTimeout(autoRetryTimer)
+  autoRetry = MAX_AUTO_RETRY
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('keyup', onKeyUp)
   window.removeEventListener('blur', onBlur)
