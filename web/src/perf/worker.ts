@@ -6,7 +6,7 @@
 
 import { avcCodecString, importKeyBundle, openSealed, parseMediaHeader, sealUnit } from './wire'
 import type { SessionKeys } from './wire'
-import { decodeHostDatagram, decodeHostMsg, encodeAck, encodeClipboard, encodeEcho, encodeInput, encodePing, encodeReport, encodeRequestKeyframe, encodeSettings } from './messages'
+import { decodeHostDatagram, decodeHostMsg, encodeAck, encodeClipboard, encodeEcho, encodeInput, encodeLost, encodePing, encodeReport, encodeRequestKeyframe, encodeSettings } from './messages'
 import type { InputEvent, QualitySettings } from './messages'
 
 const VD = (self as any).VideoDecoder
@@ -46,11 +46,18 @@ interface DecoderState {
   expected: number | null
   pending: Map<number, Waiting>
   lastSeq: number
+  /** 第几路画面（与帧头里的 stream 一致），报 Lost 时要带上。 */
+  stream: number
   width: number
   height: number
   codec: string
   /** 最近一次交给解码器的时刻，用 output 回调估计解码延迟。 */
   submitAt: number
+  /**
+   * 刚报过 Lost：这一路之前的帧已经作废，被控端发来的下一帧是从 lastSeq
+   * 那个参考帧编出来的，序号接不上也不能当缺口，收到就从头解。
+   */
+  resync: boolean
 }
 const decoders = new Map<number, DecoderState>()
 
@@ -212,10 +219,24 @@ function onDownStream(u8: Uint8Array) {
   if (flags & 0x02) {
     // 网关整帧丢弃：清掉组装状态，并立刻要一个关键帧。
     //
-    // 被控端不知道网关丢了多少（Report 里只有「收齐的帧数」），所以它不会
-    // 自己补关键帧；不主动要，画面就要冻结到下一个自然关键帧为止。
+    // 更要紧的是告诉被控端这一帧不用等了（Lost）：网关只是搬密文的中间人，
+    // 被控端按「每一帧都会被确认」推进在途窗口，丢掉的帧永远不确认，窗口
+    // 一填满编码器就停摆——画面冻住、几十秒后判失联。只请求关键帧不够：
+    // 那只是让画面重新可解，在途窗口照样被这些帧占着。
     streams.delete(seq)
     stats.dropped++
+    const stream = lane - 2
+    // 这一帧也算「收到但卡住」：报告驱动被控端调码率，网关丢的帧在它那边
+    // 看起来只是「发出去就没了」，不报它永远不会降码率。
+    let r = reportStats.get(stream)
+    if (!r) {
+      r = { frames: 0, stalled: 0 }
+      reportStats.set(stream, r)
+    }
+    r.frames++
+    r.stalled++
+    const st = decoders.get(stream)
+    if (st) sendLost(st)
     askKeyframe()
     return
   }
@@ -352,7 +373,7 @@ function decoderState(stream: number, width: number, height: number): DecoderSta
   if (!st) {
     st = {
       decoder: null, expected: null, pending: new Map(),
-      lastSeq: 0, width, height, codec: '', submitAt: 0,
+      lastSeq: 0, stream, width, height, codec: '', submitAt: 0, resync: false,
     }
     decoders.set(stream, st)
   }
@@ -414,6 +435,8 @@ function onDecoderError(st: DecoderState, e: any) {
   st.decoder = null
   st.pending.clear()
   st.expected = null
+  // 解码器重建必须从关键帧开始，那条路自己会定起点，别让 resync 抢先。
+  st.resync = false
   askKeyframe()
 }
 
@@ -439,15 +462,38 @@ function drain(st: DecoderState) {
       return
     }
     st.expected = first.seq
+    // 从头开始解了，之前那个「下一帧就是新起点」的标记用完了。
+    st.resync = false
+  }
+
+  // 报过 Lost 之后被控端从我们手里那个参考帧重新起步，序号不再连续：收到的
+  // 第一帧就是新的起点，直接接着解，别把这段当成缺口一直等下去。
+  if (st.resync && st.decoder) {
+    let first = -1
+    for (const seq of st.pending.keys()) {
+      if (first < 0 || seq < first) first = seq
+    }
+    if (first < 0) return
+    st.expected = first
+    st.resync = false
   }
 
   // 后面的关键帧可以跳过缺口：被控端放弃了那几帧，等下去只会越来越晚。
   // 有多个候选时取最小的，中间还能解的帧不白扔。
   if (st.expected !== null) {
     let jump = -1
+    let newer = false
     for (const f of st.pending.values()) {
       if (f.key && f.seq > st.expected + 3 && (jump < 0 || f.seq < jump)) jump = f.seq
+      if (f.seq > st.expected) newer = true
     }
+    // 该来的那一帧没来、后面的却到了：告诉被控端这一帧不用等了。
+    //
+    // 网关会整帧丢弃画面（它只搬密文，不参与确认），丢掉的帧永远不会被
+    // 确认，被控端的在途窗口很快被这些帧占满、编码器停摆——画面冻住、
+    // 几十秒后判失联。Lost 让它在途的这些帧作废，从我们有的参考帧恢复。
+    // 报出去之后等待队列已经清空，这一轮就不用再挑了。
+    if (newer && sendLost(st)) return
     if (jump >= 0) st.expected = jump
   }
 
@@ -485,6 +531,28 @@ function drain(st: DecoderState) {
 function sendAck(seq: number, arrived: number, stream: number) {
   lastAck.set(stream, { seq, arrived })
   sendDatagram(encodeAck(seq, arrived, stream))
+}
+
+/**
+ * 报 Lost：这一路从 lastSeq 之后都等不到了（网关丢帧、重传也没来）。
+ *
+ * 被控端收到后把在途的这些帧作废（释放窗口），并从我们手里这个参考帧重新
+ * 编下一帧，所以这边要把等待队列清掉、标记「下一帧就是新起点」。按被控端
+ * 的约定要重复报，它才敢确认我们是真等不到而不是还在路上；这里按时间节流，
+ * 不跟着每一帧刷。
+ */
+const LOST_EVERY_US = 400_000
+const lostAt = new Map<number, number>()
+
+function sendLost(st: DecoderState): boolean {
+  const now = nowUs()
+  if (now - (lostAt.get(st.stream) || 0) < LOST_EVERY_US) return false
+  lostAt.set(st.stream, now)
+  st.pending.clear()
+  st.expected = null
+  st.resync = true
+  sendDatagram(encodeLost(st.lastSeq, st.stream))
+  return true
 }
 
 function sendDatagram(plain: Uint8Array) {
