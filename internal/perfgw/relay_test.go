@@ -265,7 +265,8 @@ func TestUpRateLimit(t *testing.T) {
 	}
 }
 
-// TestNoteDropLimit 视频持续拥塞超过 10 秒要结束会话；中间恢复过就重新计时。
+// TestNoteDropLimit 视频持续拥塞超过 videoDropLimit 才结束会话；慢但还通的
+// 链路（中间有一帧成功）不算，计时会被 forward 清零。
 func TestNoteDropLimit(t *testing.T) {
 	r := &relay{sink: newSink(nil)}
 	r.noteDrop()
@@ -274,13 +275,13 @@ func TestNoteDropLimit(t *testing.T) {
 		t.Fatal("刚开始丢帧就断会话")
 	default:
 	}
-	// 把起点往前挪 11 秒，模拟持续拥塞。
-	r.dropSince.Store(time.Now().Add(-11 * time.Second).UnixNano())
+	// 把起点往前挪过阈值，模拟持续拥塞。
+	r.dropSince.Store(time.Now().Add(-videoDropLimit - time.Second).UnixNano())
 	r.noteDrop()
 	select {
 	case <-r.sink.done:
 	default:
-		t.Fatal("持续拥塞 11 秒仍未断会话")
+		t.Fatal("持续拥塞超过阈值仍未断会话")
 	}
 	if r.endReason() != "视频持续拥塞" {
 		t.Fatalf("结束原因不对: %s", r.endReason())

@@ -72,9 +72,14 @@ const (
 	// backlogReportMin 之下不报：几十毫秒的抖动不值得在面板上闪一下。
 	backlogReportMin = 50 * time.Millisecond
 
-	// videoDropLimit 是视频持续拥塞多久之后断开整个会话。一直丢帧说明浏览器
-	// 那边根本消费不动，留着只会让路由器一直读、一直丢。
-	videoDropLimit = 10 * time.Second
+	// rateWindow 是估算写出速率的最短统计窗口（见 sink.noteWritten）。
+	rateWindow = 250 * time.Millisecond
+
+	// videoDropLimit 是一帧都送不出去、持续多久之后断开整个会话。慢但还通
+	// 的链路不该被踢：只要中间有一帧成功，计时就清零（见 forward）。原来写
+	// 10 秒，4G 上偶尔一阵抖动就会把会话踢掉，浏览器只好重连，看起来就是
+	// 「一直在重连」。
+	videoDropLimit = 60 * time.Second
 
 	// datagramMax 是单个会话数据报的上限，含 9 字节会话头（4.9）。
 	datagramMax = 1000
@@ -92,6 +97,11 @@ const (
 	streamIdle = 30 * time.Second
 	// writeTimeout 是单次 WebSocket 写入与单次 QUIC 写入的上限。
 	writeTimeout = 30 * time.Second
+
+	// dropDrainMax 是放弃一帧时最多陪它读掉多少字节；dropDrainIdle 是这种
+	// 读法的单次等待上限。剩下的直接取消读取，不值得为一条垃圾流耗在这。
+	dropDrainMax  = 1 << 20
+	dropDrainIdle = 5 * time.Second
 )
 
 var (
@@ -146,10 +156,16 @@ type sink struct {
 	err         error
 	reason      string
 
-	// 写出速率的指数滑动平均（字节/秒），用来把「积压字节数」换算成时长。
+	// 写出速率的滑动平均（字节/秒），用来把「积压字节数」换算成时长。
 	// 路由器的出口带宽未知也不必知道：浏览器实际吃掉多少，这里就测多少。
+	//
+	// 按「一段时间里写出多少字节」算，不按「一条消息 / 与上一条的间隔」算：
+	// 后者会被小消息带偏——光标、Pong 只有几十字节，间隔却有十几毫秒，算出来
+	// 的瞬时速率不到 2KB/s，混进平均值后积压时长直接虚高几十倍，于是每一帧
+	// 都被判超限丢掉，画面就冻住了。
 	rate       float64
-	lastWrite  time.Time
+	winBytes   int
+	winStart   time.Time
 	lastReport time.Time
 	// reported 表示上一轮报的是「有积压」，用来在积压消失时补一条 0，
 	// 否则面板上的数字会停在最后一次读数上，看起来像一直在堵。
@@ -371,6 +387,12 @@ func (s *sink) reportBacklog() {
 	if err != nil {
 		return
 	}
+	// 这条不走 push（就是本 goroutine 自己写），但 write 会按规矩把额度扣
+	// 回去，这里必须先记上：只扣不记会把 urgentBytes 越扣越小，控制队列的
+	// 字节上限从此形同虚设。
+	s.mu.Lock()
+	s.urgentBytes += len(b)
+	s.mu.Unlock()
 	s.write(outFrame{text: true, data: b, urgent: true})
 }
 
@@ -398,23 +420,32 @@ func (s *sink) write(f outFrame) bool {
 	return true
 }
 
-// noteWritten 更新写出速率的滑动平均。间隔太短的相邻两帧测不准（一次
-// WriteMessage 可能只花几十微秒，推算出来的速率会虚高到没有意义），跳过。
+// noteWritten 更新写出速率的滑动平均。
+//
+// 统计窗口至少 rateWindow 才结算一次：窗口太短的时候一次 WriteMessage 只花
+// 几十微秒，算出来的速率能虚高到没有意义；而按「字节/窗口时长」统计不会被
+// 小消息冲淡（见 rate 字段上的说明）。
 func (s *sink) noteWritten(n int) {
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.lastWrite.IsZero() {
-		if dt := now.Sub(s.lastWrite).Seconds(); dt >= 0.002 {
-			inst := float64(n) / dt
-			if s.rate == 0 {
-				s.rate = inst
-			} else {
-				s.rate = s.rate*0.8 + inst*0.2
-			}
-		}
+	s.winBytes += n
+	if s.winStart.IsZero() {
+		s.winStart = now
+		return
 	}
-	s.lastWrite = now
+	el := now.Sub(s.winStart)
+	if el < rateWindow {
+		return
+	}
+	inst := float64(s.winBytes) / el.Seconds()
+	if s.rate == 0 {
+		s.rate = inst
+	} else {
+		s.rate = s.rate*0.6 + inst*0.4
+	}
+	s.winBytes = 0
+	s.winStart = now
 }
 
 // close 用正常的关闭帧结束 WebSocket，让浏览器能读到原因。
@@ -441,6 +472,17 @@ type relay struct {
 
 	// dropSince 是这一轮持续丢帧的起点（unix 纳秒），0 表示当前没在丢。
 	dropSince atomic.Int64
+	// 转发量与丢帧计数。画面不来时靠这几个数分清「被控端没发」「发了被丢掉」
+	// 还是「发到浏览器了但没画」：downBytes 不涨说明网关根本没从 QUIC 读到
+	// 东西，downBytes 涨而发出去的少说明丢在了这里。
+	downBytes  atomic.Int64
+	downFrames atomic.Int64
+	dropFrames atomic.Int64
+	upBytes    atomic.Int64
+	upFrames   atomic.Int64
+	// 首块日志只打一次，避免每帧刷屏。
+	firstDown atomic.Bool
+	firstUp   atomic.Bool
 	stopOnce  sync.Once
 	reason    string
 
@@ -474,8 +516,29 @@ func (r *relay) run() {
 	go r.readDatagrams(ctx)
 	go r.acceptStreams(ctx)
 
+	// 5 秒还没从被控端读到任何字节，就说明画面这一侧根本没起来：多半是
+	// 浏览器没把 Settings/RequestKeyframe 送到，或者被控端收到后不肯开流。
+	// 有这条日志就不用等会话结束再猜。
+	go func() {
+		t := time.NewTimer(5 * time.Second)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			if r.downBytes.Load() == 0 {
+				log.Printf("性能模式：会话 %d 建立 5 秒仍无下行数据（上行 %d 字节/%d 块）",
+					r.sid, r.upBytes.Load(), r.upFrames.Load())
+			}
+		case <-r.sink.done:
+		}
+	}()
+
 	<-r.sink.done
-	// 浏览器侧先断了：取消所有读取，别让 goroutine 挂在 QUIC 流上。
+	// 浏览器侧先断了：收尾前先把这一场的转发量记下来，画面不来时这是唯一
+	// 能分清「被控端没发」「发了被丢掉」的证据。
+	log.Printf("性能模式：会话 %d 转发统计 下行 %d 字节/%d 块（丢 %d 帧），上行 %d 字节/%d 块",
+		r.sid, r.downBytes.Load(), r.downFrames.Load(), r.dropFrames.Load(),
+		r.upBytes.Load(), r.upFrames.Load())
+	// 取消所有读取，别让 goroutine 挂在 QUIC 流上。
 	r.cancelReads()
 	r.sess.close()
 }
@@ -588,16 +651,26 @@ func (r *relay) forward(rd io.Reader, lane uint8, seq uint32, droppable bool) {
 		buf := (*fp)[:downHeader+downChunk]
 		n, err := rd.Read(buf[downHeader:])
 		if n > 0 {
+			r.downBytes.Add(int64(n))
+			r.downFrames.Add(1)
+			if r.firstDown.CompareAndSwap(false, true) {
+				log.Printf("性能模式：会话 %d 下行首块 通道 %d 长度 %d", r.sid, lane, n)
+			}
 			if !r.pushBlock(lane, seq, 0, buf[:downHeader+n], fp, droppable) {
 				framePool.Put(fp)
 				// 半帧已经在路上了，必须让浏览器把这条流的组装状态清掉，
 				// 否则它会一直等一个永远不来的结尾。这条标记不能跟着丢：
 				// 它只有 7 字节，走优先队列，不受积压判断影响。
 				r.pushStream(lane, seq, streamDrop|streamFin, nil, false)
-				if timed {
-					rs.CancelRead(0)
-				}
 				r.noteDrop()
+				// 把这一帧剩下的字节读掉再走。半路 CancelRead 会让被控端把
+				// 这条流当成「直连路径堵了」，同一帧改走中继再发一遍，白烧
+				// 一倍流量；读掉之后它以为发出去了，靠浏览器回的 Lost 放开
+				// 在途窗口，链路恢复得快得多。只有画面会走到这里——控制与
+				// 大块通道的推送失败已经在 push 里 fail 了整个会话。
+				if droppable {
+					r.drainStream(rd)
+				}
 				return
 			}
 			// 成功送出一帧说明链路还在动，持续拥塞的计时重新开始。
@@ -685,6 +758,11 @@ func (r *relay) readDatagrams(ctx context.Context) {
 // upStream 把浏览器的一块密文写进对应的上行通道。控制通道的会话头在握手时
 // 已经写过，大块通道按需开流；浏览器无法指定会话号，也就无法写进别的会话。
 func (r *relay) upStream(lane uint8, data []byte) error {
+	r.upBytes.Add(int64(len(data)))
+	r.upFrames.Add(1)
+	if r.firstUp.CompareAndSwap(false, true) {
+		log.Printf("性能模式：会话 %d 上行首块 通道 %d 长度 %d", r.sid, lane, len(data))
+	}
 	switch lane {
 	case laneControl:
 		return r.upControl(data)
@@ -757,6 +835,11 @@ func (r *relay) upDatagram(kind uint8, sealed []byte) error {
 	if kind != kindControlDatagram {
 		return errUpLane
 	}
+	r.upBytes.Add(int64(len(sealed)))
+	r.upFrames.Add(1)
+	if r.firstUp.CompareAndSwap(false, true) {
+		log.Printf("性能模式：会话 %d 上行首块 数据报 长度 %d", r.sid, len(sealed))
+	}
 	if len(sealed) == 0 || len(sealed)+sessionHeaderLen > datagramMax {
 		return errUpSize
 	}
@@ -777,12 +860,42 @@ func (r *relay) upDatagram(kind uint8, sealed []byte) error {
 // noteDrop 记录一次丢帧。持续丢超过 videoDropLimit 就结束会话：说明浏览器
 // 根本消费不动，继续转发只会白烧路由器。
 func (r *relay) noteDrop() {
+	r.dropFrames.Add(1)
 	now := time.Now().UnixNano()
 	if r.dropSince.Load() == 0 {
 		r.dropSince.CompareAndSwap(0, now)
 	}
 	if first := r.dropSince.Load(); first != 0 && now-first > int64(videoDropLimit) {
 		r.stop("视频持续拥塞")
+	}
+}
+
+// drainStream 把一条被放弃的流读到结尾，只丢字节不转发。
+//
+// 目的是别在被控端眼里「半路取消一条流」：那看起来像直连路径堵了，它会把
+// 同一帧改走中继再发一遍。读到 downChunk 的整数倍够多就停手，剩下的交给
+// CancelRead —— 真有几百 KB 的垃圾流也不必陪它读完。
+func (r *relay) drainStream(rd io.Reader) {
+	fp := framePool.Get().(*[]byte)
+	defer framePool.Put(fp)
+	buf := (*fp)[:downChunk]
+	rs, ok := rd.(*quic.ReceiveStream)
+	var total int
+	for total < dropDrainMax {
+		if ok {
+			_ = rs.SetReadDeadline(time.Now().Add(dropDrainIdle))
+		}
+		n, err := rd.Read(buf)
+		total += n
+		if err != nil {
+			return
+		}
+		if n == 0 {
+			return
+		}
+	}
+	if ok {
+		rs.CancelRead(0)
 	}
 }
 

@@ -297,6 +297,22 @@ export function encodeAck(seq: number, arrived: number, stream = 0): Uint8Array 
 }
 
 /**
+ * ControllerDatagram::Lost = [3, [decoded, stream?]]：这一路交给解码器的
+ * 最后一帧是 decoded，它之后的帧不用再等（也不用重传）了。
+ *
+ * 网关会按积压时长整帧丢弃画面，而它只是个搬密文的中间人、不参与确认：
+ * 被控端按「每一帧都会被确认」推进在途窗口，丢掉的帧永远不确认，窗口很快
+ * 填满、编码器停摆，几十秒后被控端还会判失联。这条消息让被控端作废这些
+ * 在途帧、从 decoded 这个参考帧恢复。
+ */
+export function encodeLost(decoded: number, stream = 0): Uint8Array {
+  const w = new CborWriter()
+  w.array(2).uint(3).array(stream ? 2 : 1).uint(decoded >>> 0)
+  if (stream) w.uint(stream)
+  return w.take()
+}
+
+/**
  * ControllerDatagram::Report = [4, [[frames, stalled], (stream?)]]。
  * 都是本周期（500ms）的个数，不是累计；frames=0 时上游不会发。
  */
