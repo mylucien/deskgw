@@ -87,3 +87,41 @@ func readDER(t *testing.T, file string) []byte {
 	}
 	return block.Bytes
 }
+
+// 证书窗口必须覆盖「现在」：没有 RTC 的路由器开机后时间可能还是 1970 年，
+// 那时签出来的证书浏览器会直接拒，renewLoop 靠 valid() 发现这件事并加密检查。
+func TestWTCertValidWindow(t *testing.T) {
+	dir := t.TempDir()
+	c := &wtCert{certFile: filepath.Join(dir, "wt.crt"), keyFile: filepath.Join(dir, "wt.key")}
+	if err := c.load(false); err != nil {
+		t.Fatalf("生成证书失败: %v", err)
+	}
+	if !c.valid() {
+		t.Fatal("新签的证书不在有效期内")
+	}
+
+	// 把窗口整体挪到未来：等价于「系统时间落后于签证书的时间」。
+	c.mu.Lock()
+	na := c.notAfter
+	c.mu.Unlock()
+	c.set(c.cert, c.hashes, time.Now().Add(time.Hour), na)
+	if c.valid() {
+		t.Fatal("NotBefore 在未来时仍被判为有效")
+	}
+}
+
+// 诊断端点没有登录，靠每 IP 限速 + 并发上限挡住滥用。这里只钉住限速这一条。
+func TestWTRateLimit(t *testing.T) {
+	var l ipLimiter
+	for i := 0; i < wtPerIPPerMin; i++ {
+		if !l.allow("192.0.2.1") {
+			t.Fatalf("第 %d 次握手就被拒了", i+1)
+		}
+	}
+	if l.allow("192.0.2.1") {
+		t.Fatalf("超过 %d 次/分钟仍然放行", wtPerIPPerMin)
+	}
+	if !l.allow("192.0.2.2") {
+		t.Fatal("限速把别的来源也挡了")
+	}
+}

@@ -68,10 +68,21 @@ interface DecoderState {
   gapSince: number
   /** 最近一次成功提交解码的时刻，tick 用它判断画面是不是卡住了。 */
   progressAt: number
+  /**
+   * 当前解码器是不是按「偏好硬件」配起来的。
+   *
+   * `prefer-hardware` 只是提示，个别浏览器/驱动会**异步**报配置不支持（走
+   * error 回调而不是 configure 抛异常）。那种情况下重建时如果还用同一个配置，
+   * 就会「报错 → 请求关键帧 → 再报错」无限循环，画面永远出不来。所以记下这个
+   * 标志，第一次报错就降级成默认配置。
+   */
+  hw: boolean
 }
 const decoders = new Map<number, DecoderState>()
 
 const stats = { frames: 0, bytes: 0, dropped: 0, decodeErrors: 0, rtt: 0, decQueue: 0, decodeLag: 0 }
+/** 见过的最小往返（微秒），用来把「采集→到达」折算成单程。 */
+let rttMinUs = 0
 let lastAck = new Map<number, { seq: number; arrived: number }>()
 
 // 解码器积压超过这个数就不再喂新帧：解不过来还继续塞，只会让每一帧都比
@@ -171,6 +182,13 @@ async function start(m: any) {
     } catch {
       octx = null
     }
+    if (!octx) {
+      // 所有权已经交出去、却拿不到 2D 上下文：这块画布彻底废了，主线程再碰它
+      // 会直接抛异常。报给页面换代重建（换成「主线程画」那条路）。
+      canvasDead = true
+      out = null
+      post({ type: 'draw-failed' })
+    }
   }
   post({ type: 'ready', drawing: !!octx })
   lastStats = { frames: 0, bytes: 0, dropped: 0, at: performance.now() }
@@ -185,7 +203,7 @@ function stop() {
   stopped = true
   if (pingTimer !== undefined) (self as any).clearInterval(pingTimer)
   if (reportTimer !== undefined) (self as any).clearInterval(reportTimer)
-  if (outTimer !== undefined) (self as any).clearInterval(outTimer)
+  if (outTimer !== undefined) (self as any).clearTimeout(outTimer)
   outTimer = undefined
   // 队列里没放的帧要显式关：VideoFrame 不 close 会一直占着显存。
   for (const f of outQ) {
@@ -386,8 +404,15 @@ async function onDatagram(sealed: Uint8Array) {
   if (dg.type === 'probe') {
     sendDatagram(encodeEcho(dg.t))
   } else {
-    const rtt = (nowUs() - dg.t) / 1000
-    if (rtt >= 0 && rtt < 60_000) stats.rtt = Math.round(rtt)
+    const rttUs = nowUs() - dg.t
+    const rtt = rttUs / 1000
+    if (rtt >= 0 && rtt < 60_000) {
+      stats.rtt = Math.round(rtt)
+      // 最小往返：算「采集→到达」时要扣掉半程。取见过的接近最小值，链路整体
+      // 变慢时按 1‰ 上抬，不会永远钉在最初那一次上。
+      if (!rttMinUs || rttUs < rttMinUs) rttMinUs = rttUs
+      else rttMinUs += Math.max(1, Math.round(rttMinUs * 0.001))
+    }
   }
 }
 
@@ -401,6 +426,8 @@ async function onDatagram(sealed: Uint8Array) {
  */
 let out: OffscreenCanvas | null = null
 let octx: any = null
+/** 画布所有权转过来了却用不了：只能等页面换代重建。 */
+let canvasDead = false
 let outW = 0
 let outH = 0
 let firstFrameSent = false
@@ -413,8 +440,19 @@ let firstFrameSent = false
  * 约 33ms，夹在 30–80ms）。代价就是这些额外延迟，所以默认不开。
  */
 let smooth = false
-/** 出帧时刻 = frame.timestamp + clockBase + targetUs。 */
-let clockBase = 0
+/**
+ * 出帧时刻 = frame.timestamp + transitMin + targetUs。
+ *
+ * `transitMin` 是「到达时刻 − 采集时刻」的**最小值**（微秒）。它不是净传输时间，
+ * 而是「两端时钟差 + 最顺那一帧的单程」，但正好可以直接用：一个每一帧都不排队
+ * 的基准。原来这里写的是 `clockBase = now − ts − targetUs`（拿第一帧当基准），
+ * 于是第一帧的到点时刻正好是 `now`——缓冲深度为 0，后面所有帧只是按采集间隔
+ * 排开。真正的额外延迟变成了「第一帧比后续帧晚到多少」，而首帧通常是个大关键帧、
+ * 恰恰到得最晚，结果缓冲深度不可控，面板写着 30–80ms、实际可能几百毫秒。
+ */
+let transitMin = 0
+/** transitMin 上次做漂移补偿的时刻：两端时钟会缓慢相对漂移，锚点必须跟着抬。 */
+let transitAt = 0
 let targetUs = 45_000
 /** 上一帧的时间戳与平滑后的帧间隔，用来算目标深度。 */
 let lastTs = 0
@@ -434,8 +472,60 @@ const SMOOTH_BURST = 3
 
 const clampUs = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v))
 
+/**
+ * 每帧的流水时间戳：收齐时刻、解出时刻。按采集时间戳索引（它被写进了
+ * EncodedVideoChunk.timestamp，解出来的 VideoFrame 带着同一个值）。
+ *
+ * 面板上「采集→到达 / 到达→解码 / 解码→上屏」三段就是这三个时刻算出来的。
+ */
+const frameMeta = new Map<number, { arrived: number; decodedAt: number }>()
+
+/** 记录一帧收齐的时刻，顺带把 transitMin 这个锚点往下压。 */
+function noteArrived(ts: number, arrived: number) {
+  // 采集时间戳为 0 说明被控端没填：所有帧会挤在同一个键上，延迟与平滑都得不出
+  // 正确结果，直接不参与（平滑会退回「解出来就画」的行为，不会卡）。
+  if (!ts) return
+  frameMeta.set(ts, { arrived, decodedAt: 0 })
+  if (frameMeta.size > 96) {
+    // Map 保持插入顺序，删最旧的：晚到的帧不会再用到它的元数据。
+    const oldest = frameMeta.keys().next()
+    if (!oldest.done) frameMeta.delete(oldest.value)
+  }
+  const d = arrived - ts
+  if (!transitMin || d < transitMin - 2_000_000) {
+    // 第一次，或者被控端时钟跳了（重连、改系统时间）：直接重锚。
+    transitMin = d
+    transitAt = arrived
+    return
+  }
+  if (d < transitMin) {
+    transitMin = d
+    transitAt = arrived
+    return
+  }
+  // 没创新低就缓慢上抬，抵消两端时钟的相对漂移（约 200ppm）。不抬的话锚点
+  // 会越来越旧，出帧时刻越来越晚，缓冲会自己越长越深。
+  if (transitAt) {
+    const leak = Math.round((arrived - transitAt) * 0.0002)
+    if (leak > 0) {
+      transitMin += leak
+      transitAt = arrived
+    }
+  }
+}
+
 /** 画出来（或转给主线程）。两条路都在这儿收口，平滑与不平滑都走它。 */
 function present(frame: any) {
+  // 「解码→上屏」和「采集→到达」两段在这里收口：解出来的帧带着采集时间戳。
+  const ts = frame.timestamp
+  const meta = frameMeta.get(ts)
+  const now = nowUs()
+  if (meta) {
+    if (meta.decodedAt) {
+      accountLatency(ts, meta, now)
+      frameMeta.delete(ts)
+    }
+  }
   if (octx && out) {
     const w = frame.displayWidth || frame.codedWidth
     const h = frame.displayHeight || frame.codedHeight
@@ -449,9 +539,20 @@ function present(frame: any) {
     }
     try {
       octx.drawImage(frame, 0, 0)
+      drawFails = 0
     } catch (e) {
-      console.warn('[perf] 画一帧失败', e)
+      // 连续画不出来说明这条画布在这个浏览器上就是不能用（所有权已经交出去、
+      // 却拿不到 2D 上下文）。报给页面换代重建，别留一块永远黑的画布。
+      if (++drawFails >= 5) {
+        postOnce('draw-failed', { type: 'draw-failed' })
+        drawFails = 0
+      } else {
+        console.warn('[perf] 画一帧失败', e)
+      }
     }
+    frame.close()
+  } else if (canvasDead) {
+    // 画布废了、主线程也画不了：关掉帧等页面重建，别把 VideoFrame 漏在显存里。
     frame.close()
   } else {
     post({ type: 'video', frame }, [frame])
@@ -462,17 +563,42 @@ function present(frame: any) {
   }
 }
 
+let drawFails = 0
+
+/**
+ * 三段延迟的平滑值（毫秒）。都被夹在合理范围内：一次时钟跳变不该把面板上的
+ * 数字顶到几万毫秒，那种读数只会让人误判。
+ */
+const lat = { capture: 0, decode: 0, present: 0 }
+/** 平滑模式下「相对于最顺那一帧多等了多久」，用来核对缓冲深度是否符合预期。 */
+let smoothMs = 0
+
+function accountLatency(ts: number, meta: { arrived: number; decodedAt: number }, presentedAt: number) {
+  const ema = (prev: number, next: number) => (prev ? prev * 0.8 + next * 0.2 : next)
+  const keep = (v: number) => (v >= 0 && v < 2000 ? Math.round(v * 10) / 10 : 0)
+  // 采集→到达：到达时刻减采集时刻里含两端时钟差，扣掉基准与半程往返才是真的
+  // 单程（用最小 RTT 近似，误差就是链路不对称那一两毫秒）。
+  const base = transitMin - Math.round(rttMinUs / 2)
+  const capMs = (meta.arrived - ts - base) / 1000
+  const decMs = (meta.decodedAt - meta.arrived) / 1000
+  const preMs = (presentedAt - meta.decodedAt) / 1000
+  if (keep(capMs)) lat.capture = keep(ema(lat.capture, capMs))
+  if (keep(decMs)) lat.decode = keep(ema(lat.decode, decMs))
+  if (keep(preMs)) lat.present = keep(ema(lat.present, preMs))
+}
+
 /** 解码产出一帧：直接画，或按时间排进平滑队列。 */
 function onDecoded(frame: any) {
+  const ts = frame.timestamp
+  // 解出时刻要在两条路上都记：三段延迟里的「到达→解码」靠它。
+  const meta = frameMeta.get(ts)
+  if (meta) meta.decodedAt = nowUs()
+  else frameMeta.set(ts, { arrived: nowUs(), decodedAt: nowUs() })
   if (!smooth) {
     present(frame)
     return
   }
-  const ts = frame.timestamp
-  if (!clockBase) {
-    // 第一帧当作「此刻该显示」：之后所有帧按采集间隔往后排。
-    clockBase = nowUs() - ts - targetUs
-  } else if (lastTs) {
+  if (lastTs) {
     const gap = ts - lastTs
     // 只信合理范围：被控端改了帧率、或时间戳跳变时不跟着乱。
     if (gap > 0 && gap < 500_000) frameGapUs = Math.round(frameGapUs * 0.9 + gap * 0.1)
@@ -481,7 +607,8 @@ function onDecoded(frame: any) {
   targetUs = clampUs(2 * frameGapUs, SMOOTH_MIN_US, SMOOTH_MAX_US)
   outQ.push(frame)
   if (outQ.length > SMOOTH_DEPTH) {
-    // 重锚：以最新这帧为准，把旧的全丢掉。画面会跳一下，但延迟回到目标值。
+    // 队列太深：到得比放得快，或者锚点偏了。丢掉旧的只留最新一帧，让延迟
+    // 回到目标值；真正的修正靠 noteArrived 里的重锚。
     while (outQ.length > 1) {
       const f = outQ.shift()
       try {
@@ -490,26 +617,54 @@ function onDecoded(frame: any) {
         /* 已经关了 */
       }
     }
-    clockBase = nowUs() - ts - targetUs
     lastTs = 0
   }
+  armPump()
+}
+
+/** 队首那一帧该在什么时刻显示。 */
+function dueAt(frame: any): number {
+  return frame.timestamp + transitMin + targetUs
 }
 
 function pump() {
+  outTimer = undefined
   if (!smooth || !outQ.length) return
-  const now = nowUs()
-  for (let n = 0; n < SMOOTH_BURST && outQ.length; n++) {
+  let n = 0
+  while (n < SMOOTH_BURST && outQ.length) {
     const head = outQ[0]
-    if (head.timestamp + clockBase + targetUs > now) break
+    if (dueAt(head) > nowUs()) break
     outQ.shift()
+    // 缓冲深度：相对「最顺那一帧」多等了多久。应当稳定在 targetUs 附近，
+    // 明显大于它说明锚点偏旧或队列在堆积。
+    const held = (nowUs() - (head.timestamp + transitMin)) / 1000
+    if (held >= 0 && held < 2000) smoothMs = smoothMs ? Math.round((smoothMs * 0.8 + held * 0.2) * 10) / 10 : Math.round(held * 10) / 10
     present(head)
+    n++
   }
+  armPump()
+}
+
+/**
+ * 按队首的到点时刻挂一次定时器。
+ *
+ * 原来是无条件 setInterval(pump, 4)：60 帧的间隔是 16.7ms，等于每秒空转 250 次，
+ * 每次都要过一遍 Worker 的事件循环。按到点时刻睡，唤醒次数降到每秒几十次。
+ */
+function armPump() {
+  if (outTimer !== undefined) {
+    ;(self as any).clearTimeout(outTimer)
+    outTimer = undefined
+  }
+  if (!smooth || !outQ.length) return
+  const waitMs = (dueAt(outQ[0]) - nowUs()) / 1000
+  outTimer = (self as any).setTimeout(pump, Math.min(100, Math.max(0.5, waitMs)))
 }
 
 function setSmooth(on: boolean) {
   if (smooth === on) return
   smooth = on
-  if (outTimer !== undefined) (self as any).clearInterval(outTimer)
+  if (outTimer !== undefined) (self as any).clearTimeout(outTimer)
   outTimer = undefined
   // 关掉时只要最新那一帧（其余丢掉）：用户切回低延迟要的是立刻看到现在，
   // 把队列里攒的旧帧一张张刷出去反而像卡了一下。
@@ -529,11 +684,10 @@ function setSmooth(on: boolean) {
     }
   }
   outQ = []
-  clockBase = 0
   lastTs = 0
   frameGapUs = 33_000
   targetUs = 45_000
-  if (on) outTimer = (self as any).setInterval(pump, 4)
+  smoothMs = 0
 }
 
 // ---- 画面 ----------------------------------------------------------------
@@ -570,6 +724,8 @@ async function handleVideo(stream: number, unit: Uint8Array, arrived: number) {
     askKeyframe()
   }
   st.pending.set(h.seq, { seq: h.seq, key: h.key, ts: h.captureUs, arrived, data: plain.subarray(h.headerLen) })
+  // 收齐时就记下到达时刻：三段延迟的「采集→到达」从这里算，平滑的锚点也靠它。
+  noteArrived(h.captureUs, arrived)
   // 刚开始等（还没解出过帧）时用它作为看门狗的起点。
   if (!st.progressAt) st.progressAt = arrived
   drain(st)
@@ -588,7 +744,7 @@ function decoderState(stream: number, width: number, height: number): DecoderSta
     st = {
       decoder: null, expected: null, pending: new Map(),
       lastSeq: 0, stream, width, height, codec: '', submitAt: 0, needKey: false,
-      progressAt: 0, askedKeyAt: 0, gapSince: 0,
+      progressAt: 0, askedKeyAt: 0, gapSince: 0, hw: false,
     }
     decoders.set(stream, st)
   }
@@ -632,10 +788,13 @@ function ensureDecoder(st: DecoderState, sample: Uint8Array): boolean {
     })
     // 先要硬件：Windows/安卓上有些机器默认会落到软解，给了提示才会挑硬解。
     // 它只是「偏好」，没有硬解时浏览器自己退回软件解码，不会因此失败；真失败
-    // 了（个别驱动的硬解配置不认），下面用默认值再来一次。
+    // 了（个别驱动的硬解配置不认），用默认配置再来一次——绝大多数是
+    // configure 抛异常，也有走异步 error 回调的，那种由 onDecoderError 降级。
+    st.hw = true
     try {
       dec.configure({ ...base, hardwareAcceleration: 'prefer-hardware' })
     } catch {
+      st.hw = false
       dec.configure(base)
     }
   } catch (e) {
@@ -688,7 +847,15 @@ function dropDecoder(st: DecoderState) {
 
 function onDecoderError(st: DecoderState, e: any) {
   stats.decodeErrors++
-  console.warn('[perf] 解码器出错', e)
+  // 「偏好硬件」的配置可能是在异步阶段才被拒的（configure 没抛异常）。这时
+  // 重建还会用同一个配置，于是报错、请求关键帧、再报错，永远出不了画面。
+  // 第一次就降级成默认配置，让下一次初始化走软解。
+  if (st.hw) {
+    st.hw = false
+    console.warn('[perf] 硬件解码配置被拒，改用默认配置重试', e)
+  } else {
+    console.warn('[perf] 解码器出错', e)
+  }
   dropDecoder(st)
   st.pending.clear()
   st.expected = null
@@ -954,29 +1121,52 @@ function askKeyframe(force = false) {
  */
 let quality: QualitySettings | null = null
 let effKbps = 0
-/** RTT 基线：见过的接近最小值。链路长期变慢时缓慢上抬，不会永远用最初的值。 */
-let rttBase = 0
-let slowSince = 0
+/** 上一次统计周期的 RTT，用来算「在涨还是在落」。 */
+let rttPrev = 0
+/** 排队延迟超过软阈值、或在持续上升的起始时刻；0 表示没在涨。 */
+let overSince = 0
+let risingSince = 0
+/** 最近一次降/升码率的时刻。 */
+let lastDrop = 0
 let lastRaise = 0
+/** 排队延迟回到低位并持续了多久。 */
+let calmSince = 0
 
-const RTT_OVER_MS = 100 // 比基线高出这么多才算排队
-const SLOW_HOLD_MS = 2_000 // 持续这么久才降，避免一次抖动就动码率
-const RAISE_EVERY_MS = 10_000 // 回升要慢：降错了比降慢了更难受
+/**
+ * 排队延迟（RTT − 最小 RTT）的阈值，单位毫秒。
+ *
+ * 这是 GCC 那套「延迟梯度」的简化版：绝对值只用来兜底，主力判据是**趋势**。
+ * 原来只等「RTT 超基线 100ms 且持续 2 秒」，等于让队列先堆满两秒——那两秒里
+ * 画面已经卡了，用户看到的是先糊一下再降。现在只要有明显排队且还在往上走，
+ * 1 秒内就开始降；真堆起来（>100ms）则立刻降一档。
+ */
+const QUEUE_HARD_MS = 100
+const QUEUE_SOFT_MS = 35
+const QUEUE_CALM_MS = 12
+const DROP_HARD = 0.75
+const DROP_SOFT = 0.9
+const RAISE_FACTOR = 1.08
+/** 降要快：两次降之间至少隔这么久，避免一次抖动把码率砍到底。 */
+const DROP_HOLD_MS = 1_000
+/** 升要慢：排队一直很浅才回升，每次间隔 8 秒、幅度 8%。 */
+const RAISE_EVERY_MS = 8_000
+const CALM_HOLD_MS = 8_000
 const MIN_KBPS = 1_200
-const DROP_FACTOR = 0.7
-const RAISE_FACTOR = 1.15
 
 function applyQuality(q: QualitySettings) {
   quality = q
   effKbps = q.bitrateKbps
-  rttBase = 0
-  slowSince = 0
+  rttPrev = 0
+  overSince = 0
+  risingSince = 0
+  lastDrop = 0
   lastRaise = 0
+  calmSince = 0
   sendControl(encodeSettings({ ...q, bitrateKbps: effKbps }))
 }
 
 /**
- * adaptBitrate 按 RTT 相对基线的抬升降码率，之后按固定间隔缓慢回升。
+ * adaptBitrate 按排队延迟的绝对值与梯度调码率。
  *
  * 只降不升会让一次偶发抖动永久压低画质；只升不降会让拥塞时一直堆队列。
  * 返回是否有变化（变化时要告知面板）。
@@ -984,28 +1174,52 @@ function applyQuality(q: QualitySettings) {
 function adaptBitrate(now: number): boolean {
   if (!quality || !quality.adaptive || !stats.rtt) return false
   const rtt = stats.rtt
-  if (rttBase === 0 || rtt < rttBase) {
-    rttBase = rtt
-  } else {
-    rttBase += Math.max(0.5, (rtt - rttBase) * 0.02)
+  // 基线就是会话里见过的最小 RTT（pong 那边维护，按 1‰ 缓慢上抬吸收链路
+  // 整体变慢）。用它而不是「第一次测到的值」：后者可能正好测在一个排队时刻。
+  const base = rttMinUs > 0 ? rttMinUs / 1000 : rtt
+  const over = Math.max(0, rtt - base)
+  const rising = rttPrev > 0 && rtt > rttPrev
+  rttPrev = rtt
+
+  const canDrop = effKbps > MIN_KBPS && now - lastDrop >= DROP_HOLD_MS
+  const drop = (f: number) => {
+    effKbps = Math.max(MIN_KBPS, Math.round((effKbps * f) / 100) * 100)
+    lastDrop = now
+    overSince = 0
+    risingSince = 0
+    sendControl(encodeSettings({ ...quality!, bitrateKbps: effKbps }))
+    return true
   }
 
-  if (rtt - rttBase > RTT_OVER_MS) {
-    if (slowSince === 0) {
-      slowSince = now
-      return false
-    }
-    if (now - slowSince >= SLOW_HOLD_MS && effKbps > MIN_KBPS) {
-      effKbps = Math.max(MIN_KBPS, Math.round((effKbps * DROP_FACTOR) / 100) * 100)
-      slowSince = now
-      sendControl(encodeSettings({ ...quality, bitrateKbps: effKbps }))
-      return true
-    }
+  // 队列已经堆起来了：立刻降一档。这不是「预防」，是止血。
+  if (over > QUEUE_HARD_MS && canDrop) return drop(DROP_HARD)
+
+  // 明显排队并且还在往上走：一秒内就降，不等它涨到 100ms。
+  if (over > QUEUE_SOFT_MS) {
+    if (!overSince) overSince = now
+    if (rising) risingSince = risingSince || now
+    else risingSince = 0
+    const held = now - overSince
+    const grad = rising && risingSince && now - risingSince >= 1_000
+    if (canDrop && (held >= 1_000 || grad)) return drop(DROP_SOFT)
+    calmSince = 0
     return false
   }
+  overSince = 0
+  risingSince = 0
 
-  slowSince = 0
-  if (effKbps < quality.bitrateKbps && now - lastRaise >= RAISE_EVERY_MS) {
+  // 排队很浅且稳定：慢慢把码率还回去。
+  if (over < QUEUE_CALM_MS) {
+    if (!calmSince) calmSince = now
+  } else {
+    calmSince = 0
+  }
+  if (
+    calmSince &&
+    now - calmSince >= CALM_HOLD_MS &&
+    effKbps < quality.bitrateKbps &&
+    now - lastRaise >= RAISE_EVERY_MS
+  ) {
     effKbps = Math.min(quality.bitrateKbps, Math.round((effKbps * RAISE_FACTOR) / 100) * 100)
     lastRaise = now
     sendControl(encodeSettings({ ...quality, bitrateKbps: effKbps }))
@@ -1078,6 +1292,11 @@ function tick() {
         decQueue,
         decodeLag: stats.decodeLag,
         capKbps: effKbps,
+        // 三段延迟（毫秒）：采集→到达、到达→解码、解码→上屏。合起来就是
+        // 「画面停顿减少」的端到端读数，但不含采集与显示设备的固定延迟。
+        lat: { ...lat },
+        // 平滑模式实际多等的时间，用来核对它是否真的接近目标深度。
+        smoothMs: smooth ? smoothMs : 0,
       },
     })
   }

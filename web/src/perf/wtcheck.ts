@@ -19,6 +19,12 @@ export interface WTProbe {
   ok: boolean
   /** 数据报往返的最小值（毫秒）。 */
   rtt?: number
+  /** 发出的数据报数。 */
+  sent?: number
+  /** 收回来的个数。 */
+  got?: number
+  /** 丢失比例（0..1）。 */
+  loss?: number
   /** 双向流也能通。 */
   stream?: boolean
   error?: string
@@ -60,7 +66,10 @@ export async function probeWebTransport(host: string): Promise<WTProbe> {
     return { ok: false, error: '取证书哈希失败：' + (e?.message || '请求出错') }
   }
   if (!info.enabled || !info.port || !info.hashes?.length) {
-    return { ok: false, error: '网关没有开启 WebTransport 验证端点（UDP 端口被占或性能模式没启用）' }
+    return {
+      ok: false,
+      error: '网关没有开启 WebTransport 诊断端点（默认关闭：在 /etc/config/deskgw 里把 perf_wt_listen 设成 0.0.0.0:4434 再重启服务）',
+    }
   }
   const h = info.hashes.find((x) => x.algorithm === 'sha-256')
   if (!h) return { ok: false, error: '网关返回的证书哈希算法不是 sha-256' }
@@ -83,31 +92,48 @@ export async function probeWebTransport(host: string): Promise<WTProbe> {
 
   let rtt: number | undefined
   let stream = false
+  // 数据报本来是「不可靠」的：丢一两个是常态，不是故障。所以发一批、等一段时间、
+  // 数回来几个，报丢包率——一个包超时就整次失败，会把「能用的链路」判成不能用。
+  const SENT = 12
+  let got = 0
   try {
     const writer = wt.datagrams.writable.getWriter()
     const reader = wt.datagrams.readable.getReader()
-    for (let i = 0; i < 5; i++) {
-      const buf = new ArrayBuffer(9)
+    for (let i = 0; i < SENT; i++) {
+      const buf = new ArrayBuffer(10)
       const view = new DataView(buf)
       view.setUint8(0, 0xa5)
+      view.setUint8(1, i)
       // 回显是原样打回来的：发出去的时刻就是唯一的载荷，回来一减就是往返。
-      view.setFloat64(1, performance.now(), true)
+      view.setFloat64(2, performance.now(), true)
       await writer.write(new Uint8Array(buf))
-      const got = await withTimeout(reader.read(), 2000, '数据报回显')
-      if (!got.done && got.value?.byteLength >= 9) {
-        const back = new DataView(got.value.buffer, got.value.byteOffset, got.value.byteLength)
-        if (back.getUint8(0) === 0xa5) {
-          const ms = performance.now() - back.getFloat64(1, true)
-          if (rtt === undefined || ms < rtt) rtt = Math.round(ms * 10) / 10
-        }
+    }
+    // 一起等：给整批 1.5 秒，中途没有新包就提前收工。
+    const deadline = performance.now() + 1500
+    while (got < SENT && performance.now() < deadline) {
+      const left = Math.max(60, deadline - performance.now())
+      let one: any
+      try {
+        one = await withTimeout(reader.read(), left, '数据报回显')
+      } catch {
+        break
       }
-      await new Promise((r) => window.setTimeout(r, 20))
+      if (one.done || !one.value || one.value.byteLength < 10) continue
+      const back = new DataView(one.value.buffer, one.value.byteOffset, one.value.byteLength)
+      if (back.getUint8(0) !== 0xa5) continue
+      got++
+      const ms = performance.now() - back.getFloat64(2, true)
+      if (ms >= 0 && (rtt === undefined || ms < rtt)) rtt = Math.round(ms * 10) / 10
     }
     writer.releaseLock()
     reader.releaseLock()
   } catch (e: any) {
     try { wt.close() } catch { /* 忽略 */ }
-    return { ok: false, error: '数据报往返失败：' + (e?.message || String(e)) }
+    return { ok: false, error: '数据报通道打不开：' + (e?.message || String(e)) }
+  }
+  if (got === 0) {
+    try { wt.close() } catch { /* 忽略 */ }
+    return { ok: false, sent: SENT, got: 0, loss: 1, error: '一个数据报都没回来（UDP 被挡，或对端不认这条通道）' }
   }
 
   try {
@@ -125,5 +151,5 @@ export async function probeWebTransport(host: string): Promise<WTProbe> {
   }
 
   try { wt.close() } catch { /* 忽略 */ }
-  return { ok: true, rtt, stream }
+  return { ok: true, rtt, sent: SENT, got, loss: (SENT - got) / SENT, stream }
 }

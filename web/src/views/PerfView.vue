@@ -132,6 +132,13 @@
             class="p-warn">· 码率降到 {{ cappedKbps }}k</span>
         </div>
         <div v-if="hostHostname" class="p-sub">被控端：{{ hostHostname }}</div>
+        <!-- 三段延迟：卡的时候能直接看出慢在哪一段——链路排队、解码跟不上、
+             还是出帧被缓冲拖住。RTT 只反映一个来回，替代不了这条。 -->
+        <div v-if="state === 'ready' && hasFrame && stats.lat && stats.lat.capture" class="p-sub">
+          延迟 采集→到达 {{ stats.lat.capture }}ms · 到达→解码 {{ stats.lat.decode }}ms ·
+          解码→上屏 {{ stats.lat.present }}ms
+          <span v-if="stats.smoothMs" class="p-warn">· 平滑缓冲 {{ stats.smoothMs }}ms</span>
+        </div>
         <!-- 只能软解时先说清楚：1080p 软解在低端设备上就是跟不上，用户会以为
              是链路慢。给一条能立刻执行的建议，比自己猜「为什么卡」有用。 -->
         <div v-if="decodeHint" class="p-sub p-warn">{{ decodeHint }}</div>
@@ -153,7 +160,7 @@
         <div class="p-div">画质</div>
         <div class="seg seg3">
           <button v-for="q in qualityPresets" :key="q.key" :class="{ on: quality === q.key }"
-            :title="q.tip" @click="setQuality(q.key)">{{ q.label }}</button>
+            :title="presetTip(q)" @click="setQuality(q.key)">{{ q.label }}</button>
         </div>
         <p class="p-note">{{ qualityNote }}</p>
 
@@ -170,6 +177,19 @@
           {{ jitter === 'smooth'
             ? '按采集时间匀速出帧：WiFi 下画面更稳，代价是多 30–80ms 延迟。'
             : '解出来就画：延迟最低。画面一顿一顿时切「平滑」。' }}
+        </p>
+
+        <div class="p-div">画面显示</div>
+        <div class="seg">
+          <button :class="{ on: fitMode === 'actual' }" title="按原始像素显示：2K 屏看 1080p 会居中留黑边，但字最清楚"
+            @click="setFit('actual')">原始像素</button>
+          <button :class="{ on: fitMode === 'fit' }" title="等比放大铺满画面区，字会略糊"
+            @click="setFit('fit')">适应窗口</button>
+        </div>
+        <p class="p-note">
+          {{ fitMode === 'fit'
+            ? '等比放大铺满窗口：字形是插值出来的，比原始像素糊一些。'
+            : '按原始像素显示：不重采样，最清楚；屏比画面大时四周留黑边。' }}
         </p>
 
         <div class="p-div">按键模式</div>
@@ -374,22 +394,36 @@ function measureStage() {
 }
 
 /**
- * 画布显示尺寸：按画面原始尺寸等比缩到能放下，绝不超过 1:1。
+ * 画布显示尺寸：按画面原始尺寸等比缩到能放下。
  *
  * 为什么不让 CSS 自己算（`width:auto` 靠元素固有尺寸）：Worker 拿走画布所有权
  * 之后，元素只是个占位符，固有尺寸是否跟着 OffscreenCanvas 变在各引擎上并不
  * 一致，赌错就是整块黑屏。这里直接按帧尺寸算好像素值，两种绘制方式都一样准。
- * 不放大是有意的：2K 屏看 1080p 会话就是 1:1 居中留黑边，放大只会更糊。
+ *
+ * 默认按 1:1 居中（2K 屏看 1080p 就是留黑边）：放大只是插值，字更糊、信息量
+ * 不变。面板里给一个「适应窗口」让需要铺满的人自己选。
  */
+type FitMode = 'actual' | 'fit'
+const fitMode = ref<FitMode>(saved('deskgw.perfFit', ['actual', 'fit'] as const, 'actual'))
+
 const canvasStyle = computed(() => {
   const { w, h } = frameSize
   if (!w || !h || !stageBox.w || !stageBox.h) return {}
-  const s = Math.min(stageBox.w / w, stageBox.h / h, 1)
+  const cap = fitMode.value === 'fit' ? 16 : 1
+  const s = Math.min(stageBox.w / w, stageBox.h / h, cap)
   return { width: `${Math.round(w * s)}px`, height: `${Math.round(h * s)}px` }
 })
+
+function setFit(k: FitMode) {
+  if (fitMode.value === k) return
+  fitMode.value = k
+  try { localStorage.setItem('deskgw.perfFit', k) } catch { /* 隐私模式忽略 */ }
+  refocus()
+}
 const stats = reactive<PerfStats>({
   fps: 0, kbps: 0, bytes: 0, dropped: 0, dropRate: 0, rtt: 0, errors: 0,
   decQueue: 0, decodeLag: 0, capKbps: 0, backlogMs: 0,
+  lat: { capture: 0, decode: 0, present: 0 }, smoothMs: 0,
 })
 let decodeSlowSince = 0
 /**
@@ -460,25 +494,53 @@ const keyMode = ref<KeyMode>(saved('deskgw.perfKeyMode', ['text', 'physical'] as
 const inputMode = ref<InputMode>(saved('deskgw.perfInputMode', ['pointer', 'touch'] as const, 'pointer'))
 const hostTouch = ref(false)
 
-// 画质三档，数值与被控端 QualitySettings::default（30 帧 / 4000 kbps / 短边 1080）对齐。
-// 自适应一直开：网络差时被控端自己降码率，比我们在这里猜更准。
+// 画质三档。码率**按分辨率算**，不写死：大致每像素每帧 0.1 bit，1080p60 约
+// 12 Mbps、4K60 约 50 Mbps。原来「60 帧 + 原分辨率 + 8 Mbps」这个组合是失衡的：
+// 像素量涨了 4 倍、码率没动，编码器只能靠加大量化把画面糊掉来满足码率。
+// 自适应一直开：链路吃不下时它会降回来，面板上能看到「码率降到 x k」。
 type QualityKey = 'smooth' | 'balanced' | 'sharp'
-const qualityPresets: Array<{ key: QualityKey; label: string; tip: string; quality: QualitySettings }> = [
-  {
-    key: 'smooth', label: '流畅', tip: '弱网优先：30 帧 / 短边 720 / 2 Mbps',
-    quality: { fps: 30, bitrateKbps: 2000, maxShort: 720, adaptive: true, codec: 0 },
-  },
-  {
-    key: 'balanced', label: '均衡', tip: '默认：30 帧 / 短边 1080 / 4 Mbps',
-    quality: { fps: 30, bitrateKbps: 4000, maxShort: 1080, adaptive: true, codec: 0 },
-  },
-  {
-    key: 'sharp', label: '清晰', tip: '高带宽：60 帧 / 原分辨率 / 8 Mbps',
-    quality: { fps: 60, bitrateKbps: 8000, maxShort: 0, adaptive: true, codec: 0 },
-  },
+interface Preset {
+  key: QualityKey
+  label: string
+  desc: string
+  fps: number
+  maxShort: number
+}
+const qualityPresets: Preset[] = [
+  { key: 'smooth', label: '流畅', desc: '弱网优先', fps: 30, maxShort: 720 },
+  { key: 'balanced', label: '均衡', desc: '默认', fps: 30, maxShort: 1080 },
+  { key: 'sharp', label: '清晰', desc: '原分辨率、高帧率', fps: 60, maxShort: 0 },
 ]
 const quality = ref<QualityKey>(saved('deskgw.perfQuality', ['smooth', 'balanced', 'sharp'] as const, 'balanced'))
-const qualityNote = computed(() => qualityPresets.find((p) => p.key === quality.value)?.tip || '')
+
+/**
+ * 目标码率（kbps）：0.1 bit/像素/帧，夹在 1.5–40 Mbps。
+ *
+ * 分辨率取被控端当前这块屏（握手时就知道），还没握手时按 1080p 估；短边档位
+ * 会先缩再算，因为编码器是在缩之后的画面上算像素量的。
+ */
+function presetKbps(p: Preset): number {
+  const d = displays.value.find((x) => x.index === wantedDisplay.value) || displays.value[0]
+  let w = frameSize.w || d?.width || 1920
+  let h = frameSize.h || d?.height || 1080
+  if (p.maxShort && Math.min(w, h) > p.maxShort) {
+    const s = p.maxShort / Math.min(w, h)
+    w = Math.round(w * s)
+    h = Math.round(h * s)
+  }
+  const kbps = Math.round((w * h * p.fps * 0.1) / 1000)
+  return Math.max(1500, Math.min(40_000, kbps))
+}
+
+function presetTip(p: Preset): string {
+  const short = p.maxShort ? `短边 ${p.maxShort}` : '原分辨率'
+  return `${p.desc}：${p.fps} 帧 / ${short} / ${(presetKbps(p) / 1000).toFixed(1)} Mbps`
+}
+
+const qualityNote = computed(() => {
+  const p = qualityPresets.find((x) => x.key === quality.value) || qualityPresets[1]
+  return presetTip(p)
+})
 
 /**
  * 抖动缓冲：默认关（低延迟），打开后 Worker 按采集时间匀速出帧。
@@ -507,7 +569,9 @@ async function testWT() {
   try {
     const r = await probeWebTransport(location.hostname)
     if (r.ok) {
-      wtText.value = `WebTransport 可用：数据报往返 ${r.rtt ?? '—'} ms${r.stream ? '，双向流正常' : '，双向流没有回显'}。`
+      const lossPct = Math.round((r.loss || 0) * 100)
+      const dp = r.sent ? `数据报 ${r.got}/${r.sent} 回显（丢 ${lossPct}%）` : '数据报通道正常'
+      wtText.value = `WebTransport 可用：${dp}，最小往返 ${r.rtt ?? '—'} ms${r.stream ? '，双向流正常' : '，双向流没有回显'}。`
     } else {
       wtText.value = 'WebTransport 不可用：' + (r.error || '未知原因')
     }
@@ -527,8 +591,8 @@ function setQuality(key: QualityKey) {
 
 function currentQuality(): QualitySettings {
   const p = qualityPresets.find((x) => x.key === quality.value) || qualityPresets[1]
-  // 直接给预设对象，被控端 sanitized() 会夹到合法范围；不在这里复制免得漏字段。
-  return p.quality
+  // 码率按当前分辨率现算；其余字段交给被控端 sanitized() 夹到合法范围。
+  return { fps: p.fps, bitrateKbps: presetKbps(p), maxShort: p.maxShort, adaptive: true, codec: 0 }
 }
 const inputHint = computed(() =>
   inputMode.value === 'touch' ? '手指触摸画面操作被控端' :
@@ -560,6 +624,13 @@ let stageRO: ResizeObserver | null = null
  * 不能再转第二次，所以每次重连都换一个新的 canvas 元素，把代际加一让 Vue 重建。
  */
 const canvasGen = ref(0)
+/**
+ * 这个浏览器上「把画布交给 Worker」走不通（拿不到 2D 上下文）。
+ *
+ * 命中一次就整个页面会话都不要再试：否则每次重连都把画布转出去、再失败、
+ * 再重连，变成死循环。
+ */
+let offscreenBroken = false
 let bannerTimer = 0
 // 横幅是不是「要显示到有结果为止」的那种（重连中）：它没有定时器，只靠 clearBanner 撤。
 let bannerSticky = false
@@ -1367,9 +1438,24 @@ function onPointerMove(ev: PointerEvent) {
     // 一个台阶；按合并事件逐个累加，轨迹才是连续的。
     let dx = 0
     let dy = 0
-    for (const e of coalesced(ev)) {
+    const list = coalesced(ev)
+    for (const e of list) {
       dx += e.movementX
       dy += e.movementY
+    }
+    // 求和是照规范来的：被合并的每个事件带的是自己那一小段增量，父事件是它们的
+    // 合计。但个别引擎给子事件的 movement 已经是「上一次 pointermove 以来的总量」，
+    // 那样逐个求和会把视角放大 N 倍（转一下鼠标转得过猛）。判据很直接：求和结果
+    // 远大于父事件自己的 movement，就把父事件当准。
+    if (list.length > 1 && (ev.movementX || ev.movementY)) {
+      const sx = Math.abs(dx)
+      const sy = Math.abs(dy)
+      const px = Math.abs(ev.movementX)
+      const py = Math.abs(ev.movementY)
+      if (sx > px * 1.5 + 2 || sy > py * 1.5 + 2) {
+        dx = ev.movementX
+        dy = ev.movementY
+      }
     }
     const ix = Math.round(dx)
     const iy = Math.round(dy)
@@ -1905,7 +1991,15 @@ function connect() {
       stopAutoRetry()
       clearBanner()
     },
-  }, displaySendIndex(), canvas.value, jitter.value === 'smooth')
+    onDrawFailed: () => {
+      // 画布所有权交出去之后拿不到 2D 上下文：这块画布已经废了，主线程再碰
+      // 它会直接抛异常（黑屏）。标记一下不再转交画布，换一块新的重连，
+      // 后面一律走「Worker 转帧、主线程画」。
+      offscreenBroken = true
+      setBanner('这块画布在 Worker 里用不了，改为主线程绘制后重连…', true)
+      void reconnect()
+    },
+  }, displaySendIndex(), offscreenBroken ? null : canvas.value, jitter.value === 'smooth')
 }
 
 /** 换显示器：协议只认握手时给的 view，改完重连一次才生效。 */
@@ -2024,6 +2118,7 @@ async function reconnect(note = '') {
   Object.assign(stats, {
     fps: 0, kbps: 0, bytes: 0, dropped: 0, dropRate: 0, rtt: 0, errors: 0,
     decQueue: 0, decodeLag: 0, capKbps: 0, backlogMs: 0,
+    lat: { capture: 0, decode: 0, present: 0 }, smoothMs: 0,
   })
   state.value = 'connecting'
   if (note) setBanner(note, true)

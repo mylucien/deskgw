@@ -27,9 +27,12 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -49,8 +52,17 @@ const (
 	wtRenewBefore = 3 * 24 * time.Hour
 	// 换证检查的间隔。换证期间旧连接不受影响：新握手才会用新证书。
 	wtRenewEvery = time.Hour
+	// 时钟明显不对（没有 RTC 的路由器开机后就是这样）时的重试间隔。
+	wtRenewSkewed = time.Minute
 	// 单条回显的上限，防止有人拿它当放大器。
 	wtMaxEcho = 1200
+	// 一个会话最多回显这么多字节：这是诊断端点，不是代理。
+	wtSessionBytes = 4 << 20
+	// 同时存在的会话上限，以及每个来源 IP 每分钟能握手几次。
+	wtMaxSessions = 16
+	wtPerIPPerMin = 12
+	// 握手/断开这类日志最短间隔：被扫端口时不能每来一个连接写一行。
+	wtLogEvery = 5 * time.Second
 )
 
 // wtCert 是一张会自己轮换的短命证书。
@@ -62,33 +74,34 @@ type wtCert struct {
 	certFile string
 	keyFile  string
 
-	mu       sync.RWMutex
-	cert     *tls.Certificate
-	hashes   []string
-	notAfter time.Time
+	mu        sync.RWMutex
+	cert      *tls.Certificate
+	hashes    []string
+	notBefore time.Time
+	notAfter  time.Time
 }
 
 // load 读取现有证书；不存在、过期或快过期就重新生成。
 func (c *wtCert) load(renew bool) error {
 	if !renew {
-		if cert, hashes, notAfter, err := readWTCert(c.certFile, c.keyFile); err == nil {
-			if time.Until(notAfter) > wtRenewBefore {
-				c.set(cert, hashes, notAfter)
+		if cert, hashes, nb, na, err := readWTCert(c.certFile, c.keyFile); err == nil {
+			if time.Until(na) > wtRenewBefore && time.Now().After(nb) {
+				c.set(cert, hashes, nb, na)
 				return nil
 			}
 		}
 	}
-	cert, hashes, notAfter, err := createWTCert(c.certFile, c.keyFile)
+	cert, hashes, nb, na, err := createWTCert(c.certFile, c.keyFile)
 	if err != nil {
 		return err
 	}
-	c.set(cert, hashes, notAfter)
+	c.set(cert, hashes, nb, na)
 	return nil
 }
 
-func (c *wtCert) set(cert *tls.Certificate, hashes []string, notAfter time.Time) {
+func (c *wtCert) set(cert *tls.Certificate, hashes []string, notBefore, notAfter time.Time) {
 	c.mu.Lock()
-	c.cert, c.hashes, c.notAfter = cert, hashes, notAfter
+	c.cert, c.hashes, c.notBefore, c.notAfter = cert, hashes, notBefore, notAfter
 	c.mu.Unlock()
 }
 
@@ -111,65 +124,92 @@ func (c *wtCert) snapshot() ([]string, time.Time) {
 	return out, c.notAfter
 }
 
-// renewLoop 每小时看一次，快到期就换。换证失败只记日志：手上那张还能用到明天。
+// valid 报告当前时刻是否真的落在证书有效期里。没有 RTC 的路由器开机后系统
+// 时间可能是 1970 年，那时按「错误时间」生成的证书浏览器会直接拒。
+func (c *wtCert) valid() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	now := time.Now()
+	return c.cert != nil && !now.Before(c.notBefore) && !now.After(c.notAfter)
+}
+
+/**
+ * renewLoop 定期检查证书。
+ *
+ * 正常情况一小时看一次；系统时间明显不对（证书还没生效或已经过期，典型的是
+ * 没有 RTC 的路由器开机后时间从 1970 开始）时改成一分钟一次——等 NTP 把时间
+ * 校准过来就立刻按正确时间重签，而不是让浏览器在接下来一小时里握手失败。
+ */
 func (c *wtCert) renewLoop(stop <-chan struct{}) {
-	t := time.NewTicker(wtRenewEvery)
-	defer t.Stop()
 	for {
+		wait := wtRenewEvery
+		if !c.valid() {
+			wait = wtRenewSkewed
+		}
+		t := time.NewTimer(wait)
 		select {
 		case <-stop:
+			t.Stop()
 			return
 		case <-t.C:
-			c.mu.RLock()
-			left := time.Until(c.notAfter)
-			c.mu.RUnlock()
-			if left > wtRenewBefore {
-				continue
-			}
-			if err := c.load(true); err != nil {
-				log.Printf("性能模式：WebTransport 证书换新失败: %v", err)
-				continue
-			}
+		}
+
+		c.mu.RLock()
+		left := time.Until(c.notAfter)
+		expired := !c.valid()
+		c.mu.RUnlock()
+		if !expired && left > wtRenewBefore {
+			continue
+		}
+		if err := c.load(true); err != nil {
+			log.Printf("性能模式：WebTransport 证书换新失败: %v", err)
+			continue
+		}
+		if expired {
+			log.Printf("性能模式：WebTransport 证书按当前系统时间重签（此前不在有效期内）")
+		} else {
 			log.Printf("性能模式：WebTransport 证书已换新")
 		}
 	}
 }
 
 // readWTCert 读一对现成的证书文件。
-func readWTCert(certFile, keyFile string) (*tls.Certificate, []string, time.Time, error) {
+func readWTCert(certFile, keyFile string) (*tls.Certificate, []string, time.Time, time.Time, error) {
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return nil, nil, time.Time{}, err
+		return nil, nil, time.Time{}, time.Time{}, err
 	}
 	if len(cert.Certificate) == 0 {
-		return nil, nil, time.Time{}, fmt.Errorf("证书为空")
+		return nil, nil, time.Time{}, time.Time{}, fmt.Errorf("证书为空")
 	}
 	leaf, err := x509.ParseCertificate(cert.Certificate[0])
 	if err != nil {
-		return nil, nil, time.Time{}, err
+		return nil, nil, time.Time{}, time.Time{}, err
 	}
 	if _, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok {
 		// serverCertificateHashes 只接受 ECDSA 证书，RSA 会被浏览器直接拒。
-		return nil, nil, time.Time{}, fmt.Errorf("证书不是 ECDSA，浏览器不接受")
+		return nil, nil, time.Time{}, time.Time{}, fmt.Errorf("证书不是 ECDSA，浏览器不接受")
 	}
-	return &cert, []string{certHashOf(cert.Certificate[0])}, leaf.NotAfter, nil
+	return &cert, []string{certHashOf(cert.Certificate[0])}, leaf.NotBefore, leaf.NotAfter, nil
 }
 
 // createWTCert 生成一张 ECDSA P-256 自签证书。
-func createWTCert(certFile, keyFile string) (*tls.Certificate, []string, time.Time, error) {
+func createWTCert(certFile, keyFile string) (*tls.Certificate, []string, time.Time, time.Time, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return nil, nil, time.Time{}, err
+		return nil, nil, time.Time{}, time.Time{}, err
 	}
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
-		return nil, nil, time.Time{}, err
+		return nil, nil, time.Time{}, time.Time{}, err
 	}
 	now := time.Now()
+	// 往前留一天：路由器对时前后差几分钟很常见，NotBefore 卡在「现在」会被
+	// 浏览器判成「还没生效」。
 	tmpl := x509.Certificate{
 		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: "deskgw-wt"},
-		NotBefore:             now.Add(-time.Hour),
+		NotBefore:             now.Add(-24 * time.Hour),
 		NotAfter:              now.Add(wtCertLife),
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
@@ -178,30 +218,30 @@ func createWTCert(certFile, keyFile string) (*tls.Certificate, []string, time.Ti
 	}
 	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
 	if err != nil {
-		return nil, nil, time.Time{}, err
+		return nil, nil, time.Time{}, time.Time{}, err
 	}
 	keyDER, err := x509.MarshalECPrivateKey(key)
 	if err != nil {
-		return nil, nil, time.Time{}, err
+		return nil, nil, time.Time{}, time.Time{}, err
 	}
 	if dir := filepath.Dir(certFile); dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, nil, time.Time{}, fmt.Errorf("创建证书目录: %w", err)
+			return nil, nil, time.Time{}, time.Time{}, fmt.Errorf("创建证书目录: %w", err)
 		}
 	}
 	if err := os.WriteFile(certFile,
 		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
-		return nil, nil, time.Time{}, fmt.Errorf("写入 WebTransport 证书: %w", err)
+		return nil, nil, time.Time{}, time.Time{}, fmt.Errorf("写入 WebTransport 证书: %w", err)
 	}
 	if err := os.WriteFile(keyFile,
 		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
-		return nil, nil, time.Time{}, fmt.Errorf("写入 WebTransport 私钥: %w", err)
+		return nil, nil, time.Time{}, time.Time{}, fmt.Errorf("写入 WebTransport 私钥: %w", err)
 	}
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return nil, nil, time.Time{}, err
+		return nil, nil, time.Time{}, time.Time{}, err
 	}
-	return &cert, []string{certHashOf(der)}, tmpl.NotAfter, nil
+	return &cert, []string{certHashOf(der)}, tmpl.NotBefore, tmpl.NotAfter, nil
 }
 
 // certHashOf 返回 DER 的 SHA-256，按 serverCertificateHashes 的格式编码。
@@ -212,13 +252,83 @@ func certHashOf(der []byte) string {
 
 // WTServer 是 WebTransport 的验证端点。它不承载任何会话数据。
 type WTServer struct {
-	ln   *quic.Listener
-	addr string
-	h3   *http3.Server
-	srv  *webtransport.Server
-	cert *wtCert
-	stop chan struct{}
-	once sync.Once
+	ln      *quic.Listener
+	addr    string
+	h3      *http3.Server
+	srv     *webtransport.Server
+	cert    *wtCert
+	stop    chan struct{}
+	once    sync.Once
+	sess    atomic.Int32
+	perIP   ipLimiter
+	logGate logGate
+}
+
+// ipLimiter 是「每个来源每分钟最多握手几次」的简单计数。
+//
+// 这个端点不需要登录（浏览器连它只带证书哈希），所以要挡住端口扫描与滥用：
+// 按 IP 限速、限制并发会话数、每个会话有回显字节上限。它本来就是临时诊断口。
+type ipLimiter struct {
+	mu sync.Mutex
+	m  map[string]*ipCount
+}
+
+type ipCount struct {
+	n     int
+	reset time.Time
+}
+
+func (l *ipLimiter) allow(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.m == nil {
+		l.m = make(map[string]*ipCount)
+	}
+	now := time.Now()
+	c := l.m[ip]
+	if c == nil || now.After(c.reset) {
+		// 顺手清掉过期条目，避免被大量不同 IP 撑大。
+		if len(l.m) > 512 {
+			for k, v := range l.m {
+				if now.After(v.reset) {
+					delete(l.m, k)
+				}
+			}
+		}
+		l.m[ip] = &ipCount{n: 1, reset: now.Add(time.Minute)}
+		return true
+	}
+	if c.n >= wtPerIPPerMin {
+		return false
+	}
+	c.n++
+	return true
+}
+
+// logGate 给握手/断开这类高频日志限流：被扫端口时最多每 wtLogEvery 写一行，
+// 顺带报出被省略的条数。
+type logGate struct {
+	mu      sync.Mutex
+	last    time.Time
+	dropped int
+}
+
+func (g *logGate) printf(format string, args ...any) {
+	g.mu.Lock()
+	if time.Since(g.last) < wtLogEvery {
+		g.dropped++
+		g.mu.Unlock()
+		return
+	}
+	n := g.dropped
+	g.dropped = 0
+	g.last = time.Now()
+	g.mu.Unlock()
+	if n > 0 {
+		log.Printf(format+"（另有 %d 条同类日志被省略）", append(args, n)...)
+		return
+	}
+	log.Printf(format, args...)
 }
 
 // newWTServer 绑定 UDP 端口并准备好 HTTP/3 处理链。端口被占时返回错误，调用方
@@ -237,21 +347,59 @@ func newWTServer(cfg config.Config) (*WTServer, error) {
 		return nil, fmt.Errorf("监听 %s: %w", cfg.PerfWTListen, err)
 	}
 
+	s := &WTServer{
+		addr: pc.LocalAddr().String(), cert: cert, stop: make(chan struct{}),
+	}
+
 	mux := http.NewServeMux()
 	h3 := &http3.Server{Handler: mux}
-	// 这个只做连通性验证：回显字节，不读任何本地状态。跨站页面即使连上也只
-	// 能听到自己发出去的回声，所以不做 Origin 限制（默认策略会因为端口不同
-	// 直接拒掉，那样反而验证不了）。
-	wt := &webtransport.Server{H3: h3, CheckOrigin: func(*http.Request) bool { return true }}
+	wt := &webtransport.Server{
+		H3: h3,
+		// 只接受「页面自己来测」这一种来源：Origin 的主机名必须和请求的 Host
+		// 一致。这样别的站点即使知道端口，也没法拿它当回显器（它本来只回显
+		// 请求方自己发的字节，但不该给任意网站开一个 UDP 出口）。
+		CheckOrigin: func(r *http.Request) bool {
+			origin := r.Header.Get("Origin")
+			if origin == "" {
+				// 不是浏览器（自写的诊断客户端）没有 Origin，放行。
+				return true
+			}
+			u, err := url.Parse(origin)
+			if err != nil {
+				return false
+			}
+			host := r.Host
+			if h, _, err := net.SplitHostPort(host); err == nil {
+				host = h
+			}
+			return strings.EqualFold(u.Hostname(), host)
+		},
+	}
 	mux.HandleFunc(wtPath, func(w http.ResponseWriter, r *http.Request) {
+		if !s.perIP.allow(wtClientIP(r)) {
+			s.logGate.printf("性能模式：WebTransport 握手被限流（%s）", wtClientIP(r))
+			http.Error(w, "too many requests", http.StatusTooManyRequests)
+			return
+		}
+		if s.sess.Add(1) > wtMaxSessions {
+			s.sess.Add(-1)
+			s.logGate.printf("性能模式：WebTransport 并发会话已满（%d）", wtMaxSessions)
+			http.Error(w, "too many sessions", http.StatusServiceUnavailable)
+			return
+		}
 		sess, err := wt.Upgrade(w, r)
 		if err != nil {
-			log.Printf("性能模式：WebTransport 升级失败: %v", err)
+			s.sess.Add(-1)
+			s.logGate.printf("性能模式：WebTransport 升级失败: %v", err)
 			http.Error(w, "upgrade failed", http.StatusInternalServerError)
 			return
 		}
-		go echoSession(sess)
+		go func() {
+			defer s.sess.Add(-1)
+			echoSession(sess)
+		}()
 	})
+	s.h3, s.srv = h3, wt
 
 	ln, err := quic.Listen(pc, &tls.Config{
 		MinVersion:     tls.VersionTLS13,
@@ -272,10 +420,8 @@ func newWTServer(cfg config.Config) (*WTServer, error) {
 		pc.Close()
 		return nil, fmt.Errorf("启动 WebTransport QUIC 监听: %w", err)
 	}
-	return &WTServer{
-		ln: ln, addr: pc.LocalAddr().String(), h3: h3, srv: wt, cert: cert,
-		stop: make(chan struct{}),
-	}, nil
+	s.ln = ln
+	return s, nil
 }
 
 // start 起接受循环与换证循环。
@@ -293,7 +439,9 @@ func (s *WTServer) accept() {
 				return
 			default:
 			}
-			// 单条连接握手失败（比如浏览器中途放弃）不该停掉监听。
+			// 单条连接握手失败（比如浏览器中途放弃、端口扫描）不该停掉监听，
+			// 也不该每个失败都写一行日志。
+			s.logGate.printf("性能模式：WebTransport 握手失败: %v", err)
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
@@ -302,7 +450,7 @@ func (s *WTServer) accept() {
 				select {
 				case <-s.stop:
 				default:
-					log.Printf("性能模式：WebTransport 连接结束: %v", err)
+					s.logGate.printf("性能模式：WebTransport 连接结束: %v", err)
 				}
 			}
 		}()
@@ -321,9 +469,14 @@ func (s *WTServer) close() error {
 func (s *WTServer) hashes() ([]string, time.Time) { return s.cert.snapshot() }
 
 // echoSession 把数据报原样打回去，并回显双向流上的字节。
+//
+// 有总字节上限：这是诊断端点，被拿来当中继或压测目标都不合适。用完就挂断，
+// 前端那边的结论已经拿到了。
 func echoSession(sess *webtransport.Session) {
 	defer func() { _ = sess.CloseWithError(0, "") }()
 	ctx := sess.Context()
+	var left atomic.Int64
+	left.Store(wtSessionBytes)
 
 	go func() {
 		for {
@@ -333,6 +486,9 @@ func echoSession(sess *webtransport.Session) {
 			}
 			if len(b) > wtMaxEcho {
 				b = b[:wtMaxEcho]
+			}
+			if left.Add(-int64(len(b))) < 0 {
+				return
 			}
 			if err := sess.SendDatagram(b); err != nil {
 				return
@@ -352,6 +508,9 @@ func echoSession(sess *webtransport.Session) {
 				for {
 					n, rerr := str.Read(buf)
 					if n > 0 {
+						if left.Add(-int64(n)) < 0 {
+							return
+						}
 						if _, werr := str.Write(buf[:n]); werr != nil {
 							return
 						}
@@ -365,4 +524,12 @@ func echoSession(sess *webtransport.Session) {
 	}()
 
 	<-ctx.Done()
+}
+
+// wtClientIP 取来源 IP：这个端点在独立端口上、没有反代，直接用 RemoteAddr。
+func wtClientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
 }

@@ -35,6 +35,16 @@ export interface PerfStats {
   capKbps?: number
   /** 网关写队列的积压时长（毫秒）。只在真有积压时才会更新。 */
   backlogMs?: number
+  /**
+   * 三段延迟（毫秒）：采集→到达、到达→解码、解码→上屏。
+   *
+   * 采集→到达是用「到达时刻减采集时刻」的最小值当基准、再扣掉半个最小 RTT
+   * 得到的，误差就是链路不对称那一两毫秒；另两段是浏览器自己的时钟，准的。
+   * 三段合起来不含采集设备与显示器本身的固定延迟。
+   */
+  lat?: { capture: number; decode: number; present: number }
+  /** 平滑模式实际多等的时间（毫秒），应当接近目标深度（30–80ms）。 */
+  smoothMs?: number
 }
 
 export interface PerfHandlers {
@@ -70,6 +80,11 @@ export interface PerfHandlers {
    */
   onEnded?: (reason: string, kind?: 'host' | 'lost') => void
   onFatal?: (message: string) => void
+  /**
+   * Worker 拿不到画布上下文（所有权已经交出去、`getContext('2d')` 却返回空）。
+   * 这块画布从此不能再用，页面要换代重建并改走「Worker 转帧、主线程画」。
+   */
+  onDrawFailed?: () => void
 }
 
 export interface PerfConnection {
@@ -304,6 +319,10 @@ export function connectPerf(
           break
         case 'decode-support':
           h.onDecodeSupport?.({ hardware: !!m.hardware, software: !!m.software })
+          break
+        case 'draw-failed':
+          // 画布已经废了：这条连接只能收尾，让页面换代重建后再走主线程画法。
+          settle(() => h.onDrawFailed?.())
           break
         case 'fatal':
           // 解码器起不来时 Worker 已经没救了：报错并关连接，别让会话记录
