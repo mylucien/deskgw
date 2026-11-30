@@ -3,10 +3,11 @@
     <div class="stage" ref="stage">
       <canvas
         ref="canvas"
+        :key="canvasGen"
         tabindex="0"
         :title="inputHint"
         :class="{ idle: !hasFrame }"
-        :style="{ cursor: cursorStyle }"
+        :style="[{ cursor: cursorStyle }, canvasStyle]"
         @pointerdown="onPointerDown"
         @pointerup="onPointerUp"
         @pointercancel="onPointerCancel"
@@ -155,6 +156,21 @@
             :title="q.tip" @click="setQuality(q.key)">{{ q.label }}</button>
         </div>
         <p class="p-note">{{ qualityNote }}</p>
+
+        <!-- 平滑是「用延迟换平稳」，和低延迟相反，所以做成开关而不是默认值：
+             静态办公看不出差别，动态画面在 WiFi 下才有感。 -->
+        <div class="p-div">流畅度</div>
+        <div class="seg">
+          <button :class="{ on: jitter === 'low' }" title="解出来就画，延迟最低"
+            @click="setJitter('low')">低延迟</button>
+          <button :class="{ on: jitter === 'smooth' }" title="按采集时间匀速出帧，多约 2 帧延迟，画面更平稳"
+            @click="setJitter('smooth')">平滑</button>
+        </div>
+        <p class="p-note">
+          {{ jitter === 'smooth'
+            ? '按采集时间匀速出帧：WiFi 下画面更稳，代价是多 30–80ms 延迟。'
+            : '解出来就画：延迟最低。画面一顿一顿时切「平滑」。' }}
+        </p>
 
         <div class="p-div">按键模式</div>
         <div class="seg">
@@ -337,6 +353,29 @@ const decodeHint = computed(() => {
   return ''
 })
 const frameSize = reactive({ w: 0, h: 0 })
+// 舞台（画面区）的可用尺寸。画面按它等比缩放到能放下的最大尺寸，不放大。
+const stageBox = reactive({ w: 0, h: 0 })
+
+function measureStage() {
+  const r = stage.value?.getBoundingClientRect()
+  stageBox.w = Math.round(r?.width || 0)
+  stageBox.h = Math.round(r?.height || 0)
+}
+
+/**
+ * 画布显示尺寸：按画面原始尺寸等比缩到能放下，绝不超过 1:1。
+ *
+ * 为什么不让 CSS 自己算（`width:auto` 靠元素固有尺寸）：Worker 拿走画布所有权
+ * 之后，元素只是个占位符，固有尺寸是否跟着 OffscreenCanvas 变在各引擎上并不
+ * 一致，赌错就是整块黑屏。这里直接按帧尺寸算好像素值，两种绘制方式都一样准。
+ * 不放大是有意的：2K 屏看 1080p 会话就是 1:1 居中留黑边，放大只会更糊。
+ */
+const canvasStyle = computed(() => {
+  const { w, h } = frameSize
+  if (!w || !h || !stageBox.w || !stageBox.h) return {}
+  const s = Math.min(stageBox.w / w, stageBox.h / h, 1)
+  return { width: `${Math.round(w * s)}px`, height: `${Math.round(h * s)}px` }
+})
 const stats = reactive<PerfStats>({
   fps: 0, kbps: 0, bytes: 0, dropped: 0, dropRate: 0, rtt: 0, errors: 0,
   decQueue: 0, decodeLag: 0, capKbps: 0, backlogMs: 0,
@@ -430,6 +469,22 @@ const qualityPresets: Array<{ key: QualityKey; label: string; tip: string; quali
 const quality = ref<QualityKey>(saved('deskgw.perfQuality', ['smooth', 'balanced', 'sharp'] as const, 'balanced'))
 const qualityNote = computed(() => qualityPresets.find((p) => p.key === quality.value)?.tip || '')
 
+/**
+ * 抖动缓冲：默认关（低延迟），打开后 Worker 按采集时间匀速出帧。
+ *
+ * 放在面板里而不是自动判断：它是「用延迟换平稳」，该由用户按当下的场景决定。
+ */
+type Jitter = 'low' | 'smooth'
+const jitter = ref<Jitter>(saved('deskgw.perfJitter', ['low', 'smooth'] as const, 'low'))
+
+function setJitter(k: Jitter) {
+  if (jitter.value === k) return
+  jitter.value = k
+  try { localStorage.setItem('deskgw.perfJitter', k) } catch { /* 隐私模式忽略 */ }
+  conn?.setSmooth(k === 'smooth')
+  refocus()
+}
+
 function setQuality(key: QualityKey) {
   if (quality.value === key) return
   quality.value = key
@@ -466,6 +521,13 @@ const vw = ref(window.innerWidth)
 const vh = ref(window.innerHeight)
 
 let conn: PerfConnection | null = null
+/** 画面区的尺寸观察者：全屏切换、软键盘、面板展开都可能改它。 */
+let stageRO: ResizeObserver | null = null
+/**
+ * 画布代际。Worker 拿走画布所有权（transferControlToOffscreen）之后，这个元素
+ * 不能再转第二次，所以每次重连都换一个新的 canvas 元素，把代际加一让 Vue 重建。
+ */
+const canvasGen = ref(0)
 let bannerTimer = 0
 // 横幅是不是「要显示到有结果为止」的那种（重连中）：它没有定时器，只靠 clearBanner 撤。
 let bannerSticky = false
@@ -502,6 +564,7 @@ function measurePage() {
   const r = pageEl.value?.getBoundingClientRect()
   vw.value = Math.round(r?.width || window.innerWidth)
   vh.value = Math.round(r?.height || window.innerHeight)
+  measureStage()
   if (fabX.value < 0) {
     fabX.value = clamp(vw.value - FAB_SIZE - FAB_MARGIN, FAB_EDGE, maxX())
     fabY.value = clamp(vh.value - FAB_SIZE - FAB_MARGIN, FAB_EDGE, maxY())
@@ -670,6 +733,8 @@ function toggleKeyboard() {
 function onViewportResize() {
   const vv = window.visualViewport
   if (!vv) return
+  // 软键盘弹收会改画面区高度，画布要跟着重新算显示尺寸。
+  measureStage()
   if (document.activeElement !== ime.value) {
     keyboardUp.value = false
     return
@@ -1756,6 +1821,17 @@ function connect() {
     },
     onEvent,
     onVideo,
+    // Worker 自己画时主线程收不到帧：尺寸与「首帧到了」都得由它转告。
+    onFrameSize: (w, h) => {
+      frameSize.w = w
+      frameSize.h = h
+    },
+    onFirstFrame: () => {
+      if (hasFrame.value) return
+      hasFrame.value = true
+      window.clearTimeout(firstFrameTimer)
+      firstFrameStuck.value = false
+    },
     onStats: (s) => { Object.assign(stats, s); noteDecodeHealth(s) },
     onDecodeSupport: (d) => { decodeSoft.value = !d.hardware },
     // 网关只在写队列开始堆积时报这个数，平时不触发。
@@ -1797,7 +1873,7 @@ function connect() {
       stopAutoRetry()
       clearBanner()
     },
-  }, displaySendIndex())
+  }, displaySendIndex(), canvas.value, jitter.value === 'smooth')
 }
 
 /** 换显示器：协议只认握手时给的 view，改完重连一次才生效。 */
@@ -1896,6 +1972,10 @@ async function reconnect(note = '') {
   if (reconnecting.value || !cur) return
   reconnecting.value = true
   shutdown()
+  // 上一次的画布所有权已经交给 Worker 了，同一个元素不能再转一次：换代重建，
+  // 等 DOM 更新完再 connect（connect 里要把新元素转给新 Worker）。
+  canvasGen.value++
+  await nextTick()
   errorKind.value = ''
   errorText.value = ''
   endedReason.value = ''
@@ -1947,6 +2027,11 @@ onMounted(() => {
     measurePage()
     if (!touchDevice && inputMode.value === 'pointer' && keyMode.value === 'text') focusIme()
   })
+  // 全屏进入/退出、面板占位变化都会改画面区大小，window.resize 不一定触发。
+  if (typeof ResizeObserver !== 'undefined' && stage.value) {
+    stageRO = new ResizeObserver(() => measureStage())
+    stageRO.observe(stage.value)
+  }
   window.addEventListener('keydown', onKeyDown)
   window.addEventListener('keyup', onKeyUp)
   window.addEventListener('blur', onBlur)
@@ -1969,6 +2054,8 @@ onBeforeUnmount(() => {
   // 页面走了就别再自动重连：定时器会在组件销毁后再去签票据。
   window.clearTimeout(autoRetryTimer)
   autoRetry = MAX_AUTO_RETRY
+  stageRO?.disconnect()
+  stageRO = null
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('keyup', onKeyUp)
   window.removeEventListener('blur', onBlur)

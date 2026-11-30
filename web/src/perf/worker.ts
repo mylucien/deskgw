@@ -123,12 +123,13 @@ function concat(parts: Uint8Array[], total = 0): Uint8Array {
 self.onmessage = (ev: MessageEvent) => {
   const m = ev.data
   if (!m || typeof m !== 'object') return
-  if (m.type === 'start') void start(m.keys)
+  if (m.type === 'start') void start(m)
   else if (m.type === 'frame') onBinary(new Uint8Array(m.data as ArrayBuffer))
   // 输入的时间戳在这里取：协议要求它与 Ping 用同一个时钟，而 Ping 用的是
   // Worker 里的 performance.now()。主线程是另一个 realm，时间原点不同。
   else if (m.type === 'input') sendControl(encodeInput(nowUs(), m.events as InputEvent[]))
   else if (m.type === 'settings') applyQuality(m.quality as QualitySettings)
+  else if (m.type === 'smooth') setSmooth(!!m.on)
   else if (m.type === 'clipboard') {
     const text = String(m.text || '')
     void sendBulk(encodeClipboard(text)).then(() => {
@@ -155,14 +156,23 @@ function flush() {
   p.then(() => post({ type: 'flushed' }))
 }
 
-async function start(bundle: any) {
+async function start(m: any) {
   try {
-    keys = await importKeyBundle(bundle)
+    keys = await importKeyBundle(m.keys)
   } catch (e) {
     post({ type: 'fatal', message: '会话密钥无法使用：' + String(e) })
     return
   }
-  post({ type: 'ready' })
+  // 主线程把画布的所有权转过来了：解码后直接在这里画，主线程不再参与。
+  if (m.canvas) {
+    out = m.canvas as OffscreenCanvas
+    try {
+      octx = out.getContext('2d', { alpha: false, desynchronized: true } as any)
+    } catch {
+      octx = null
+    }
+  }
+  post({ type: 'ready', drawing: !!octx })
   lastStats = { frames: 0, bytes: 0, dropped: 0, at: performance.now() }
   pingTimer = (self as any).setInterval(tick, 1000)
   reportTimer = (self as any).setInterval(reportTick, REPORT_EVERY_MS)
@@ -175,6 +185,17 @@ function stop() {
   stopped = true
   if (pingTimer !== undefined) (self as any).clearInterval(pingTimer)
   if (reportTimer !== undefined) (self as any).clearInterval(reportTimer)
+  if (outTimer !== undefined) (self as any).clearInterval(outTimer)
+  outTimer = undefined
+  // 队列里没放的帧要显式关：VideoFrame 不 close 会一直占着显存。
+  for (const f of outQ) {
+    try {
+      f.close()
+    } catch {
+      /* 已经关了 */
+    }
+  }
+  outQ = []
   for (const st of decoders.values()) {
     try {
       st.decoder?.close()
@@ -370,6 +391,151 @@ async function onDatagram(sealed: Uint8Array) {
   }
 }
 
+// ---- 画面输出：在 Worker 里画，可选的小抖动缓冲 ---------------------------
+
+/**
+ * 主线程转过所有权的画布。
+ *
+ * 拿不到（浏览器不支持 `transferControlToOffscreen`）就退回老路：把 VideoFrame
+ * 转给主线程去画。两条路只差最后一笔，解码与背压完全一样。
+ */
+let out: OffscreenCanvas | null = null
+let octx: any = null
+let outW = 0
+let outH = 0
+let firstFrameSent = false
+
+/**
+ * 平滑模式（默认关，面板里的开关）。
+ *
+ * 关着的时候是「解出来就画」：延迟最低，但 WiFi/TCP 成批到帧时画面会一顿一顿。
+ * 打开后按帧自带的采集时间匀速出，目标深度 2 帧左右（30fps 约 65ms、60fps
+ * 约 33ms，夹在 30–80ms）。代价就是这些额外延迟，所以默认不开。
+ */
+let smooth = false
+/** 出帧时刻 = frame.timestamp + clockBase + targetUs。 */
+let clockBase = 0
+let targetUs = 45_000
+/** 上一帧的时间戳与平滑后的帧间隔，用来算目标深度。 */
+let lastTs = 0
+let frameGapUs = 33_000
+let outQ: any[] = []
+let outTimer: number | undefined
+
+const SMOOTH_MIN_US = 30_000
+const SMOOTH_MAX_US = 80_000
+/**
+ * 队列上限。到这儿还没放完说明帧到得比放得快（网络突发或时钟基准偏了）：
+ * 丢掉旧的重新对齐，宁可掉几帧也别让延迟一路涨上去——那样平滑会变成越用越卡。
+ */
+const SMOOTH_DEPTH = 8
+/** 一次定时器最多放几帧：不设上限时突发会把队列一口气刷空，等于没平滑。 */
+const SMOOTH_BURST = 3
+
+const clampUs = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v))
+
+/** 画出来（或转给主线程）。两条路都在这儿收口，平滑与不平滑都走它。 */
+function present(frame: any) {
+  if (octx && out) {
+    const w = frame.displayWidth || frame.codedWidth
+    const h = frame.displayHeight || frame.codedHeight
+    if (w && h && (w !== outW || h !== outH)) {
+      out.width = w
+      out.height = h
+      outW = w
+      outH = h
+      // 主线程要靠它缩放自绘光标、显示分辨率。
+      post({ type: 'frame-size', w, h })
+    }
+    try {
+      octx.drawImage(frame, 0, 0)
+    } catch (e) {
+      console.warn('[perf] 画一帧失败', e)
+    }
+    frame.close()
+  } else {
+    post({ type: 'video', frame }, [frame])
+  }
+  if (!firstFrameSent) {
+    firstFrameSent = true
+    post({ type: 'first-frame' })
+  }
+}
+
+/** 解码产出一帧：直接画，或按时间排进平滑队列。 */
+function onDecoded(frame: any) {
+  if (!smooth) {
+    present(frame)
+    return
+  }
+  const ts = frame.timestamp
+  if (!clockBase) {
+    // 第一帧当作「此刻该显示」：之后所有帧按采集间隔往后排。
+    clockBase = nowUs() - ts - targetUs
+  } else if (lastTs) {
+    const gap = ts - lastTs
+    // 只信合理范围：被控端改了帧率、或时间戳跳变时不跟着乱。
+    if (gap > 0 && gap < 500_000) frameGapUs = Math.round(frameGapUs * 0.9 + gap * 0.1)
+  }
+  lastTs = ts
+  targetUs = clampUs(2 * frameGapUs, SMOOTH_MIN_US, SMOOTH_MAX_US)
+  outQ.push(frame)
+  if (outQ.length > SMOOTH_DEPTH) {
+    // 重锚：以最新这帧为准，把旧的全丢掉。画面会跳一下，但延迟回到目标值。
+    while (outQ.length > 1) {
+      const f = outQ.shift()
+      try {
+        f.close()
+      } catch {
+        /* 已经关了 */
+      }
+    }
+    clockBase = nowUs() - ts - targetUs
+    lastTs = 0
+  }
+}
+
+function pump() {
+  if (!smooth || !outQ.length) return
+  const now = nowUs()
+  for (let n = 0; n < SMOOTH_BURST && outQ.length; n++) {
+    const head = outQ[0]
+    if (head.timestamp + clockBase + targetUs > now) break
+    outQ.shift()
+    present(head)
+  }
+}
+
+function setSmooth(on: boolean) {
+  if (smooth === on) return
+  smooth = on
+  if (outTimer !== undefined) (self as any).clearInterval(outTimer)
+  outTimer = undefined
+  // 关掉时只要最新那一帧（其余丢掉）：用户切回低延迟要的是立刻看到现在，
+  // 把队列里攒的旧帧一张张刷出去反而像卡了一下。
+  if (!on && outQ.length) {
+    const newest = outQ[outQ.length - 1]
+    for (let i = 0; i < outQ.length - 1; i++) {
+      try {
+        outQ[i].close()
+      } catch {
+        /* 已经关了 */
+      }
+    }
+    try {
+      present(newest)
+    } catch {
+      /* 画不出来就丢 */
+    }
+  }
+  outQ = []
+  clockBase = 0
+  lastTs = 0
+  frameGapUs = 33_000
+  targetUs = 45_000
+  if (on) outTimer = (self as any).setInterval(pump, 4)
+}
+
 // ---- 画面 ----------------------------------------------------------------
 
 async function handleVideo(stream: number, unit: Uint8Array, arrived: number) {
@@ -460,7 +626,7 @@ function ensureDecoder(st: DecoderState, sample: Uint8Array): boolean {
             stats.decodeLag = Math.round(stats.decodeLag * 0.8 + lag * 0.2)
           }
         }
-        post({ type: 'video', frame }, [frame])
+        onDecoded(frame)
       },
       error: (e: any) => onDecoderError(st, e),
     })
