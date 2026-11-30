@@ -131,6 +131,9 @@
             class="p-warn">· 码率降到 {{ cappedKbps }}k</span>
         </div>
         <div v-if="hostHostname" class="p-sub">被控端：{{ hostHostname }}</div>
+        <!-- 只能软解时先说清楚：1080p 软解在低端设备上就是跟不上，用户会以为
+             是链路慢。给一条能立刻执行的建议，比自己猜「为什么卡」有用。 -->
+        <div v-if="decodeHint" class="p-sub p-warn">{{ decodeHint }}</div>
         <!-- 多显示器：协议没有运行中切换的消息，view 只在握手（ControllerIntro）
              里给一次，所以选屏靠重连生效。这里给出可点的入口，别让人以为
              画面是坏的。 -->
@@ -322,11 +325,45 @@ const shownDisplayNo = computed(() => {
 })
 // ready 之后迟迟没有首帧（锁屏、UAC、采集没起来）时给一句提示。
 const firstFrameStuck = ref(false)
+/**
+ * 解码能力的结论，只来自 Worker 的探测与运行中的实测：
+ * 「软」是浏览器明确说只能软解，「慢」是 fps 上不去且解码延迟在涨。
+ */
+const decodeSoft = ref(false)
+const decodeSlow = ref(false)
+const decodeHint = computed(() => {
+  if (decodeSoft.value) return '这台设备只能用软件解码：画质切到「流畅」（720p）会明显顺畅。'
+  if (decodeSlow.value) return '解码跟不上当前画质：切到「流畅」或改用普通模式会更顺。'
+  return ''
+})
 const frameSize = reactive({ w: 0, h: 0 })
 const stats = reactive<PerfStats>({
   fps: 0, kbps: 0, bytes: 0, dropped: 0, dropRate: 0, rtt: 0, errors: 0,
   decQueue: 0, decodeLag: 0, capKbps: 0, backlogMs: 0,
 })
+let decodeSlowSince = 0
+/**
+ * 运行中判据：fps 上不去、解码延迟在涨，说明这一侧解不过来。
+ *
+ * 要连续 5 秒才算数：切屏、大关键帧、刚恢复的那一两秒都会有这种读数，一见
+ * 就提示等于天天报警。
+ */
+function noteDecodeHealth(s: PerfStats) {
+  const fps = s.fps || 0
+  const lag = s.decodeLag || 0
+  const q = s.decQueue || 0
+  if (!(fps > 0 && fps < 15 && (lag >= 60 || q >= 4))) {
+    decodeSlowSince = 0
+    if (decodeSlow.value) decodeSlow.value = false
+    return
+  }
+  if (!decodeSlowSince) {
+    decodeSlowSince = Date.now()
+    return
+  }
+  if (Date.now() - decodeSlowSince >= 5000) decodeSlow.value = true
+}
+
 // 自适应把码率压下来时才显示：等于设定值说明没降过，不必占版面。
 const cappedKbps = computed(() => {
   const cap = stats.capKbps || 0
@@ -843,11 +880,29 @@ function flushInput() {
   conn?.sendInput(events)
 }
 
+/**
+ * 点击、滚轮、按键立即发，不等下一帧。
+ *
+ * 攒到 rAF 再发等于给每个按键、每次点击白加最多 16.7ms（刷新率低时更多）：
+ * 用户在等的是「按下就动」，而这 16ms 在远端完全看不出来是在等什么。鼠标
+ * 移动仍然按帧合并——那一路是连续量，合并掉中间点看不出来，还能省包。
+ */
 function push(ev: InputEvent) {
+  pending.push(ev)
+  if (raf) {
+    cancelAnimationFrame(raf)
+    raf = 0
+  }
+  flushInput()
+}
+
+/** 连续量（鼠标移动）：一帧一次，中间点由 onPointerMove 决定要不要补。 */
+function pushQueued(ev: InputEvent) {
   pending.push(ev)
   if (!raf) raf = requestAnimationFrame(flushInput)
 }
 
+/** 鼠标移动合并：同一帧内只留最后一个绝对位置。 */
 function pushMove(ev: InputEvent) {
   const last = pending[pending.length - 1]
   if (last && last.kind === 'move') pending[pending.length - 1] = ev
@@ -855,9 +910,14 @@ function pushMove(ev: InputEvent) {
   if (!raf) raf = requestAnimationFrame(flushInput)
 }
 
-/** 指针在画布上的位置，归一化到 0..1；拖到画布外时夹住。 */
-function point(ev: { clientX: number; clientY: number }) {
-  const r = canvas.value?.getBoundingClientRect()
+/**
+ * 指针在画布上的位置，归一化到 0..1；拖到画布外时夹住。
+ *
+ * rect 可以由调用方传入：合并事件一帧里要算好几个点，每个都
+ * getBoundingClientRect() 就是每帧多读几次布局，白白拖慢输入处理。
+ */
+function point(ev: { clientX: number; clientY: number }, rect?: DOMRect | null) {
+  const r = rect || canvas.value?.getBoundingClientRect()
   if (!r?.width || !r.height) return null
   return {
     x: Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width)),
@@ -865,7 +925,20 @@ function point(ev: { clientX: number; clientY: number }) {
   }
 }
 
-// 浏览器与协议对鼠标键的编号不同：中键在浏览器是 1、协议里是 2。
+/** 一帧内被合并掉的指针位置。不支持该接口的浏览器（老 Safari）退回事件本身。 */
+type CoalescingEvent = PointerEvent & { getCoalescedEvents?: () => PointerEvent[] }
+function coalesced(ev: PointerEvent): PointerEvent[] {
+  const fn = (ev as CoalescingEvent).getCoalescedEvents
+  if (typeof fn !== 'function') return [ev]
+  try {
+    const list = fn.call(ev)
+    return list && list.length ? list : [ev]
+  } catch {
+    // 非受信任事件（合成事件）上调用会抛，退回原事件。
+    return [ev]
+  }
+}
+
 const webButton: Record<number, number> = { 0: 0, 2: 1, 1: 2, 3: 3, 4: 4 }
 
 // 触摸模式：浏览器 pointerId → 协议的触摸点 id（0..9，与 MAX_TOUCH_POINTS 一致）。
@@ -1191,13 +1264,27 @@ function onPointerMove(ev: PointerEvent) {
   }
   if (cursorMode.value === 0) {
     // 被控端把光标藏起来了（游戏里转视角）：改发相对移动。
-    const dx = Math.round(ev.movementX)
-    const dy = Math.round(ev.movementY)
-    if (dx || dy) push({ kind: 'delta', dx, dy })
+    //
+    // 浏览器会把一帧内的多次移动合并成一个 pointermove，被合并掉的那些位置
+    // 只存在于 getCoalescedEvents() 里。转视角时丢掉它们，远端看到的就是一帧
+    // 一个台阶；按合并事件逐个累加，轨迹才是连续的。
+    let dx = 0
+    let dy = 0
+    for (const e of coalesced(ev)) {
+      dx += e.movementX
+      dy += e.movementY
+    }
+    const ix = Math.round(dx)
+    const iy = Math.round(dy)
+    if (ix || iy) push({ kind: 'delta', dx: ix, dy: iy })
     return
   }
-  const p = point(ev)
-  if (p) pushMove({ kind: 'move', x: p.x, y: p.y })
+  // 拖拽轨迹同理：合并事件里的中间点要一起发，否则快速拖动在远端是一条折线。
+  const rect = canvas.value?.getBoundingClientRect() || null
+  for (const e of coalesced(ev)) {
+    const p = point(e, rect)
+    if (p) pushQueued({ kind: 'move', x: p.x, y: p.y })
+  }
   // 桌面收到远端形状后自绘光标，跟着系统指针走（触屏的虚拟指针走 drawVirtualCursor）。
   if (!touchDevice && activeShape.value) {
     const sr = stage.value?.getBoundingClientRect()
@@ -1669,7 +1756,8 @@ function connect() {
     },
     onEvent,
     onVideo,
-    onStats: (s) => Object.assign(stats, s),
+    onStats: (s) => { Object.assign(stats, s); noteDecodeHealth(s) },
+    onDecodeSupport: (d) => { decodeSoft.value = !d.hardware },
     // 网关只在写队列开始堆积时报这个数，平时不触发。
     onBacklog: (ms) => { stats.backlogMs = ms },
     onError: (kind, message) => {
@@ -1817,6 +1905,10 @@ async function reconnect(note = '') {
   frameSize.h = 0
   encoderName.value = ''
   hostHostname.value = ''
+  // 解码能力的结论属于上一次会话：新会话换画质、换设备都可能不同，探测会重来。
+  decodeSoft.value = false
+  decodeSlow.value = false
+  decodeSlowSince = 0
   Object.assign(stats, {
     fps: 0, kbps: 0, bytes: 0, dropped: 0, dropRate: 0, rtt: 0, errors: 0,
     decQueue: 0, decodeLag: 0, capKbps: 0, backlogMs: 0,

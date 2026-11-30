@@ -49,6 +49,12 @@ export interface PerfHandlers {
   onBacklog?: (ms: number) => void
   onError?: (kind: string, message: string) => void
   /**
+   * 这一侧的解码能力：`hardware=false` 表示连「偏好硬件」的配置都不支持，
+   * 也就是确定只能软解；`software` 是软解能不能开（false 说明这路编码整个
+   * 不支持）。只在会话开始时探测一次。
+   */
+  onDecodeSupport?: (d: { hardware: boolean; software: boolean }) => void
+  /**
    * 会话结束。`kind` 区分「谁结束的」：
    * - `host`：被控端主动结束（用户踢人、换控制码），重连没有意义；
    * - `lost`：链路断了（被控端进程重启、解锁/切桌面时它自己重连、网络抖动），
@@ -249,6 +255,9 @@ export function connectPerf(wsPath: string, hostId: number, h: PerfHandlers, dis
           break
         case 'stats':
           h.onStats?.(m.stats as PerfStats)
+          break
+        case 'decode-support':
+          h.onDecodeSupport?.({ hardware: !!m.hardware, software: !!m.software })
           break
         case 'fatal':
           // 解码器起不来时 Worker 已经没救了：报错并关连接，别让会话记录
