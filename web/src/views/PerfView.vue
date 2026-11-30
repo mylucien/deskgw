@@ -118,6 +118,17 @@
           {{ resLabel }} · {{ stats.fps }} fps · {{ rateLabel }} · RTT {{ stats.rtt }} ms
           <span v-if="stats.dropRate">· 丢 {{ stats.dropRate }}/s</span>
           <span v-if="stats.errors">· 解码错误 {{ stats.errors }}</span>
+          <!-- 卡的时候靠这三个数定位：网关积压=路由器队列，解码队列=这一侧
+               跟不上，码率下降=自适应已经介入。没有它们只能靠猜。 -->
+          <span v-if="stats.backlogMs && stats.backlogMs >= 50"
+            title="路由器写队列里堆着的画面换算成的时长。持续上涨说明链路或浏览器消费不过来。"
+            class="p-warn">· 网关积压 {{ stats.backlogMs }}ms</span>
+          <span v-if="stats.decQueue && stats.decQueue > 2"
+            title="解码器里还没解完的帧数。大于 3 时会主动丢到下一个关键帧。"
+            class="p-warn">· 解码队列 {{ stats.decQueue }}</span>
+          <span v-if="cappedKbps"
+            title="RTT 持续高于基线后自动下调的码率，之后会缓慢回升。"
+            class="p-warn">· 码率降到 {{ cappedKbps }}k</span>
         </div>
         <div v-if="hostHostname" class="p-sub">被控端：{{ hostHostname }}</div>
         <!-- 多显示器：协议没有运行中切换的消息，view 只在握手（ControllerIntro）
@@ -266,7 +277,16 @@ const shownDisplayNo = computed(() => {
 // ready 之后迟迟没有首帧（锁屏、UAC、采集没起来）时给一句提示。
 const firstFrameStuck = ref(false)
 const frameSize = reactive({ w: 0, h: 0 })
-const stats = reactive<PerfStats>({ fps: 0, kbps: 0, bytes: 0, dropped: 0, dropRate: 0, rtt: 0, errors: 0 })
+const stats = reactive<PerfStats>({
+  fps: 0, kbps: 0, bytes: 0, dropped: 0, dropRate: 0, rtt: 0, errors: 0,
+  decQueue: 0, decodeLag: 0, capKbps: 0, backlogMs: 0,
+})
+// 自适应把码率压下来时才显示：等于设定值说明没降过，不必占版面。
+const cappedKbps = computed(() => {
+  const cap = stats.capKbps || 0
+  const want = currentQuality().bitrateKbps
+  return cap > 0 && cap < want ? cap : 0
+})
 // 自绘光标的兜底图：还没收到被控端形状时用普通模式同款箭头。
 const DEFAULT_CURSOR_SVG = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="19" viewBox="0 0 12 19">'
@@ -1457,7 +1477,9 @@ function drawFrame() {
     frameSize.h = frame.displayHeight
   }
   // getContext 每帧调用虽然返回同一个对象，但要走一遍参数校验；缓存起来。
-  if (!ctx2d) ctx2d = c.getContext('2d', { alpha: false })
+  // desynchronized 让画布走「不跟合成器同步」的路径，少一次 vsync 排队；
+  // 远端画面本来就要立刻显示，不需要为撕裂做补偿。
+  if (!ctx2d) ctx2d = c.getContext('2d', { alpha: false, desynchronized: true })
   if (ctx2d) {
     try {
       // VideoFrame 是 CanvasImageSource，TS 的旧 lib 里还没列进去。
@@ -1574,6 +1596,8 @@ function connect() {
     onEvent,
     onVideo,
     onStats: (s) => Object.assign(stats, s),
+    // 网关只在写队列开始堆积时报这个数，平时不触发。
+    onBacklog: (ms) => { stats.backlogMs = ms },
     onError: (kind, message) => {
       errorKind.value = kind
       errorText.value = message
@@ -1681,7 +1705,10 @@ async function reconnect() {
   frameSize.h = 0
   encoderName.value = ''
   hostHostname.value = ''
-  Object.assign(stats, { fps: 0, kbps: 0, bytes: 0, dropped: 0, dropRate: 0, rtt: 0, errors: 0 })
+  Object.assign(stats, {
+    fps: 0, kbps: 0, bytes: 0, dropped: 0, dropRate: 0, rtt: 0, errors: 0,
+    decQueue: 0, decodeLag: 0, capKbps: 0, backlogMs: 0,
+  })
   state.value = 'connecting'
   try {
     const t = await post<{ session_id: number; ws_path: string }>('/perf/ticket', { host_id: cur.hostId })
@@ -1805,6 +1832,8 @@ onBeforeUnmount(() => {
 .p-meta { padding: 10px 12px 4px; font-size: 12px; line-height: 1.7; color: #9ca3af;
   font-variant-numeric: tabular-nums; flex: none; }
 .p-meta b { color: #e5e7eb; letter-spacing: .5px; }
+/* 诊断项只在出问题时出现，用暖色把它们从常规读数里区分出来。 */
+.p-meta .p-warn { color: #fbbf24; cursor: help; }
 .p-sub { color: #8f9aaa; font-size: 11px; }
 /* 顶栏隐藏后，用户名与「改密码 / 退出」挪到这里。 */
 .p-account { display: flex; align-items: center; gap: 6px; padding: 0 12px 4px;

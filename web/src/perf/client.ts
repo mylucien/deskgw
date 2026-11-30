@@ -27,6 +27,14 @@ export interface PerfStats {
   dropRate: number
   rtt: number
   errors: number
+  /** 解码器里还没解完的帧数（取最深的画面）。 */
+  decQueue?: number
+  /** 从提交解码到拿到画面的平均间隔（毫秒）。 */
+  decodeLag?: number
+  /** 因拥塞自动下调后的码率；等于用户设定值时说明没降过。 */
+  capKbps?: number
+  /** 网关写队列的积压时长（毫秒）。只在真有积压时才会更新。 */
+  backlogMs?: number
 }
 
 export interface PerfHandlers {
@@ -34,6 +42,11 @@ export interface PerfHandlers {
   onEvent?: (e: HostEvent) => void
   onVideo?: (frame: VideoFrame) => void
   onStats?: (s: PerfStats) => void
+  /**
+   * 网关写队列的积压时长。网关每秒最多报一次、且只在积压超过 50ms 时报，
+   * 所以这个回调平时根本不会触发——它只在真的出问题时给一个数。
+   */
+  onBacklog?: (ms: number) => void
   onError?: (kind: string, message: string) => void
   onEnded?: (reason: string) => void
   onFatal?: (message: string) => void
@@ -267,6 +280,10 @@ export function connectPerf(wsPath: string, hostId: number, h: PerfHandlers, dis
         settle(() => h.onError?.(m.kind || 'serverError', m.message || '连接失败'))
       } else if (m.type === 'ended') {
         settle(() => h.onEnded?.(m.reason || ''))
+      } else if (m.type === 'stats' && typeof m.backlogMs === 'number') {
+        // 网关只在自己的写队列开始堆东西时发这条，用来给面板一个「积压了
+        // 多久」的绝对值，不用回路由器翻日志。
+        h.onBacklog?.(m.backlogMs)
       }
       return
     }

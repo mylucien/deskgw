@@ -13,10 +13,12 @@ import (
 	"time"
 )
 
-// drain 读一条 sink 队列里的消息，超时算失败。
+// drain 读一条 sink 队列里的消息（优先队列也算），超时算失败。
 func drain(t *testing.T, s *sink) outFrame {
 	t.Helper()
 	select {
+	case f := <-s.urgent:
+		return f
 	case f := <-s.out:
 		return f
 	case <-time.After(time.Second):
@@ -75,7 +77,7 @@ func TestForwardChunksAndFin(t *testing.T) {
 	}
 }
 
-// TestPushQueueLimits 队列满时：视频丢弃、控制通道让整个会话失败。
+// TestPushQueueLimits 队列满时：视频丢弃，控制队列单独计，两边都满才断会话。
 func TestPushQueueLimits(t *testing.T) {
 	s := newSink(nil)
 	for i := 0; i < queueItems; i++ {
@@ -89,8 +91,17 @@ func TestPushQueueLimits(t *testing.T) {
 	if s.err != nil {
 		t.Fatal("丢视频帧不应结束会话")
 	}
-	if s.push(outFrame{data: []byte{0}}, false) {
-		t.Fatal("队列满了还接受控制消息")
+	// 控制消息走独立队列：视频堆满时它必须还能进，否则一条卡住的画面会把
+	// Pong 一起堵死，RTT 虚高、码率自适应跟着误判。
+	if !s.push(outFrame{data: []byte{0}, urgent: true}, false) {
+		t.Fatal("视频堆满时控制消息应当仍可入队")
+	}
+	// 控制队列自己也满了，才结束会话。
+	for i := 0; i < urgentQueueItems; i++ {
+		s.push(outFrame{data: []byte{0}, urgent: true}, false)
+	}
+	if s.err == nil {
+		t.Fatal("控制队列满了仍接受控制消息")
 	}
 	if !errors.Is(s.err, errQueueFull) {
 		t.Fatalf("控制通道超限应当结束会话: %v", s.err)
@@ -99,6 +110,66 @@ func TestPushQueueLimits(t *testing.T) {
 	case <-s.done:
 	default:
 		t.Fatal("结束会话后 done 应当关闭")
+	}
+}
+
+// TestBacklogDropsVideo 长队列按「积压时长」丢帧，而不是等 2MiB 塞满。
+//
+// 这是这次改动的核心：8Mbps 下 2MiB 也要 2 秒才塞满，等塞满再丢，浏览器
+// 早就攒了一堆过期画面。
+func TestBacklogDropsVideo(t *testing.T) {
+	s := newSink(nil)
+	// 实测写出速率 1MiB/s 时，队列里 1MiB 就是 1 秒积压。
+	s.rate = 1 << 20
+	s.bytes = 1 << 20
+	if s.push(outFrame{data: make([]byte, 1024)}, true) {
+		t.Fatal("积压 1 秒还接受视频帧")
+	}
+	if s.err != nil {
+		t.Fatal("积压丢帧不应结束会话")
+	}
+	// 控制消息不看积压：它小、且必须及时到。
+	if !s.push(outFrame{data: make([]byte, 1024), urgent: true}, false) {
+		t.Fatal("积压时控制消息被拒")
+	}
+}
+
+// TestBacklogKeepsShallow 积压没到上限时照常收帧，避免正常抖动也丢。
+func TestBacklogKeepsShallow(t *testing.T) {
+	s := newSink(nil)
+	s.rate = 1 << 20
+	s.bytes = 64 << 10 // 约 64ms
+	if !s.push(outFrame{data: make([]byte, 1024)}, true) {
+		t.Fatal("只积压 64ms 就丢帧")
+	}
+}
+
+// TestBacklogUnknownRate 还没测出写出速率时不按积压丢帧：会话刚开始队列
+// 本来就是空的，这时乱丢只会让首帧迟迟出不来。
+func TestBacklogUnknownRate(t *testing.T) {
+	s := newSink(nil)
+	s.bytes = 1 << 20
+	if !s.push(outFrame{data: make([]byte, 1024)}, true) {
+		t.Fatal("速率未知时不该丢帧")
+	}
+}
+
+// TestDiscardReleasesBuffer 放弃一条已入队的消息要同时归还名额与缓冲，
+// 否则会话结束时丢弃的视频块永远回不到池子里。
+func TestDiscardReleasesBuffer(t *testing.T) {
+	s := newSink(nil)
+	if !s.push(outFrame{data: make([]byte, 100)}, true) {
+		t.Fatal("应当入队")
+	}
+	f := drain(t, s)
+	recycled := 0
+	f.recycle = func() { recycled++ }
+	s.discard(f)
+	if s.bytes != 0 {
+		t.Fatalf("丢弃后字节数没归零: %d", s.bytes)
+	}
+	if recycled != 1 {
+		t.Fatalf("缓冲没有归还: %d", recycled)
 	}
 }
 
@@ -135,6 +206,8 @@ func TestStopSendsEnded(t *testing.T) {
 	// 重复调用只发一条。
 	r.stop("再来一次")
 	select {
+	case f := <-r.sink.urgent:
+		t.Fatalf("重复 stop 又发了一条: %+v", f)
 	case f := <-r.sink.out:
 		t.Fatalf("重复 stop 又发了一条: %+v", f)
 	default:

@@ -36,6 +36,8 @@ interface Waiting {
   seq: number
   key: boolean
   ts: number
+  /** 这一帧收齐的本地时刻（nowUs）。用来判断它是不是已经在队列里等太久。 */
+  arrived: number
   data: Uint8Array
 }
 
@@ -47,11 +49,19 @@ interface DecoderState {
   width: number
   height: number
   codec: string
+  /** 最近一次交给解码器的时刻，用 output 回调估计解码延迟。 */
+  submitAt: number
 }
 const decoders = new Map<number, DecoderState>()
 
-const stats = { frames: 0, bytes: 0, dropped: 0, decodeErrors: 0, rtt: 0 }
+const stats = { frames: 0, bytes: 0, dropped: 0, decodeErrors: 0, rtt: 0, decQueue: 0, decodeLag: 0 }
 let lastAck = new Map<number, { seq: number; arrived: number }>()
+
+// 解码器积压超过这个数就不再喂新帧：解不过来还继续塞，只会让每一帧都比
+// 真实时间晚得更多，而画面看起来「一直慢半拍」。
+const MAX_DECODE_QUEUE = 3
+// 一帧在待解码队列里躺超过这个时长，解出来也已经是过去式，直接跳到关键帧。
+const STALE_FRAME_US = 400_000
 
 // 每 500ms 向被控端报一次各路画面的收帧情况，驱动它调码率。上游 pack 之间
 // 隔 15ms 且有更晚的包越过就算「卡住」（等重传）；浏览器侧看不到 QUIC 重传，
@@ -81,7 +91,7 @@ self.onmessage = (ev: MessageEvent) => {
   // 输入的时间戳在这里取：协议要求它与 Ping 用同一个时钟，而 Ping 用的是
   // Worker 里的 performance.now()。主线程是另一个 realm，时间原点不同。
   else if (m.type === 'input') sendControl(encodeInput(nowUs(), m.events as InputEvent[]))
-  else if (m.type === 'settings') sendControl(encodeSettings(m.quality as QualitySettings))
+  else if (m.type === 'settings') applyQuality(m.quality as QualitySettings)
   else if (m.type === 'clipboard') {
     const text = String(m.text || '')
     void sendBulk(encodeClipboard(text)).then(() => {
@@ -200,9 +210,13 @@ function onDownStream(u8: Uint8Array) {
   buf.size += data.length
 
   if (flags & 0x02) {
-    // 网关整帧丢弃：清掉组装状态。
+    // 网关整帧丢弃：清掉组装状态，并立刻要一个关键帧。
+    //
+    // 被控端不知道网关丢了多少（Report 里只有「收齐的帧数」），所以它不会
+    // 自己补关键帧；不主动要，画面就要冻结到下一个自然关键帧为止。
     streams.delete(seq)
     stats.dropped++
+    askKeyframe()
     return
   }
   if (!(flags & 0x01)) {
@@ -322,7 +336,7 @@ async function handleVideo(stream: number, unit: Uint8Array, arrived: number) {
     st.expected = null
     askKeyframe()
   }
-  st.pending.set(h.seq, { seq: h.seq, key: h.key, ts: h.captureUs, data: plain.subarray(h.headerLen) })
+  st.pending.set(h.seq, { seq: h.seq, key: h.key, ts: h.captureUs, arrived, data: plain.subarray(h.headerLen) })
   drain(st)
 }
 
@@ -338,7 +352,7 @@ function decoderState(stream: number, width: number, height: number): DecoderSta
   if (!st) {
     st = {
       decoder: null, expected: null, pending: new Map(),
-      lastSeq: 0, width, height, codec: '',
+      lastSeq: 0, width, height, codec: '', submitAt: 0,
     }
     decoders.set(stream, st)
   }
@@ -360,6 +374,14 @@ function ensureDecoder(st: DecoderState, sample: Uint8Array): boolean {
     dec = new VD({
       output: (frame: any) => {
         stats.frames++
+        // 从提交解码到拿到画面之间的间隔。顺序解码时这就是「积压了多少」
+        // 的近似值，面板上能直接看出是这一侧跟不上还是链路慢。
+        if (st.submitAt) {
+          const lag = (nowUs() - st.submitAt) / 1000
+          if (lag >= 0 && lag < 5000) {
+            stats.decodeLag = Math.round(stats.decodeLag * 0.8 + lag * 0.2)
+          }
+        }
         post({ type: 'video', frame }, [frame])
       },
       error: (e: any) => onDecoderError(st, e),
@@ -396,6 +418,15 @@ function onDecoderError(st: DecoderState, e: any) {
 }
 
 function drain(st: DecoderState) {
+  // 解码端背压：积压超过三帧说明这一侧跟不上（软解、主线程卡、刚才一阵
+  // 积压）。继续往里喂，输出只会越来越晚；清掉等待队列，从关键帧重新开始。
+  if (st.decoder && st.decoder.decodeQueueSize > MAX_DECODE_QUEUE) {
+    st.pending.clear()
+    st.expected = null
+    askKeyframe()
+    return
+  }
+
   if (!st.decoder) {
     let first: Waiting | null = null
     for (const f of st.pending.values()) {
@@ -425,7 +456,16 @@ function drain(st: DecoderState) {
     if (!f) break
     st.pending.delete(f.seq)
     if (!st.decoder) break
+    // 太晚的帧不发：解出来的画面已经是几百毫秒前的，白白占住解码器，还会
+    // 把后面的帧一起往后拖。整段丢掉，从关键帧重来。
+    if (f.arrived && nowUs() - f.arrived > STALE_FRAME_US) {
+      st.pending.clear()
+      st.expected = null
+      askKeyframe()
+      return
+    }
     try {
+      st.submitAt = nowUs()
       st.decoder.decode(new (self as any).EncodedVideoChunk({
         type: f.key ? 'key' : 'delta',
         timestamp: f.ts,
@@ -511,6 +551,77 @@ function askKeyframe(force = false) {
   sendControl(encodeRequestKeyframe(last, 0))
 }
 
+// ---- 码率自适应 -----------------------------------------------------------
+
+/**
+ * 用户设定的画质，以及当前实际下发给被控端的码率。
+ *
+ * 被控端自己的自适应只看得见它收到的 Ack 与 Report，网关队列里排队的延迟
+ * 它完全看不见——队列里的帧到浏览器时仍然「很均匀」，Report 判不出卡住。
+ * 浏览器量到的 RTT 才是端到端延迟，所以由这一侧主动降码率。
+ */
+let quality: QualitySettings | null = null
+let effKbps = 0
+/** RTT 基线：见过的接近最小值。链路长期变慢时缓慢上抬，不会永远用最初的值。 */
+let rttBase = 0
+let slowSince = 0
+let lastRaise = 0
+
+const RTT_OVER_MS = 100 // 比基线高出这么多才算排队
+const SLOW_HOLD_MS = 2_000 // 持续这么久才降，避免一次抖动就动码率
+const RAISE_EVERY_MS = 10_000 // 回升要慢：降错了比降慢了更难受
+const MIN_KBPS = 1_200
+const DROP_FACTOR = 0.7
+const RAISE_FACTOR = 1.15
+
+function applyQuality(q: QualitySettings) {
+  quality = q
+  effKbps = q.bitrateKbps
+  rttBase = 0
+  slowSince = 0
+  lastRaise = 0
+  sendControl(encodeSettings({ ...q, bitrateKbps: effKbps }))
+}
+
+/**
+ * adaptBitrate 按 RTT 相对基线的抬升降码率，之后按固定间隔缓慢回升。
+ *
+ * 只降不升会让一次偶发抖动永久压低画质；只升不降会让拥塞时一直堆队列。
+ * 返回是否有变化（变化时要告知面板）。
+ */
+function adaptBitrate(now: number): boolean {
+  if (!quality || !quality.adaptive || !stats.rtt) return false
+  const rtt = stats.rtt
+  if (rttBase === 0 || rtt < rttBase) {
+    rttBase = rtt
+  } else {
+    rttBase += Math.max(0.5, (rtt - rttBase) * 0.02)
+  }
+
+  if (rtt - rttBase > RTT_OVER_MS) {
+    if (slowSince === 0) {
+      slowSince = now
+      return false
+    }
+    if (now - slowSince >= SLOW_HOLD_MS && effKbps > MIN_KBPS) {
+      effKbps = Math.max(MIN_KBPS, Math.round((effKbps * DROP_FACTOR) / 100) * 100)
+      slowSince = now
+      sendControl(encodeSettings({ ...quality, bitrateKbps: effKbps }))
+      return true
+    }
+    return false
+  }
+
+  slowSince = 0
+  if (effKbps < quality.bitrateKbps && now - lastRaise >= RAISE_EVERY_MS) {
+    effKbps = Math.min(quality.bitrateKbps, Math.round((effKbps * RAISE_FACTOR) / 100) * 100)
+    lastRaise = now
+    sendControl(encodeSettings({ ...quality, bitrateKbps: effKbps }))
+    return true
+  }
+  return false
+}
+
 // ---- 心跳与统计 -----------------------------------------------------------
 
 /** 每 500ms 报一次各路画面的收帧情况；这一周期没画面就不报（上游的规则）。 */
@@ -531,6 +642,16 @@ function tick() {
   dropStaleStreams()
 
   const now = performance.now()
+  adaptBitrate(now)
+
+  // 解码队列取所有画面里最深的一条：面板上看的是「最糟的那一路」。
+  let decQueue = 0
+  for (const st of decoders.values()) {
+    const d = st.decoder?.decodeQueueSize || 0
+    if (d > decQueue) decQueue = d
+  }
+  stats.decQueue = decQueue
+
   if (lastStats.at) {
     const dt = (now - lastStats.at) / 1000
     post({
@@ -544,6 +665,9 @@ function tick() {
         dropRate: Math.round((stats.dropped - lastStats.dropped) / dt),
         rtt: stats.rtt,
         errors: stats.decodeErrors,
+        decQueue,
+        decodeLag: stats.decodeLag,
+        capKbps: effKbps,
       },
     })
   }

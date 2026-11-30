@@ -398,8 +398,16 @@ func (l *limitListener) Accept() (net.Conn, error) {
 		<-l.sem
 		return nil, err
 	}
+	// 必须在这一层设：ServeTLS 会在外面再包一层 tls.Listener，进到处理器
+	// 手里的已经是 *tls.Conn，拿不到 fd。
+	setNoSentLowat(c, notsentLowatBytes)
 	return &limitConn{Conn: c, release: func() { <-l.sem }}, nil
 }
+
+// notsentLowatBytes 是内核发送队列里允许「还没发出去」的字节数。128KiB 在
+// 8Mbps 下约 130ms，正好落在应用层 200ms 积压阈值之内：先让内核把住，
+// 应用层再兜一道。详见 notsent_linux.go。
+const notsentLowatBytes = 128 << 10
 
 // limitConn 只在首次 Close 时归还名额：http.Server 与上层可能重复关闭同一条连接，
 // 重复归还会把信号量下溢成负数，容量的语义就废了。

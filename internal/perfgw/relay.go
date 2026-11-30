@@ -43,9 +43,28 @@ const (
 	// 既能摊平内存峰值，也不至于把 WebSocket 消息发得过碎。
 	downChunk = 64 << 10
 
-	// 写队列的暂定上限（4.10）：超过之后视频丢帧，控制通道断开会话。
-	queueBytes = 32 << 20
+	// 写队列的字节上限（4.10）：超过之后视频丢帧，控制通道断开会话。
+	//
+	// 这个数只是兜底。真正决定丢不丢帧的是下面按「积压时长」算的阈值：
+	// 32MiB 在 8Mbps 下相当于 32 秒，队列能堆这么久，等链路恢复后浏览器
+	// 拿到的是一串早就过期的画面，看起来就是「卡一下、之后一直慢半拍」。
+	queueBytes = 2 << 20
 	queueItems = 1024
+
+	// videoBacklogLimit 是画面在队列里能停留的上限。超过就整帧丢掉，让浏览
+	// 器跳过这段并请求关键帧。200ms 大约是 12 帧（60fps）的存储量，正好是
+	// 「还能感觉不到」与「已经开始慢半拍」的分界。
+	videoBacklogLimit = 200 * time.Millisecond
+
+	// urgentQueueItems 是控制消息独立队列的容量。控制帧都很小（数据报、
+	// Pong、光标引用、剪贴板），128 条足够吸收一次突发。
+	urgentQueueItems = 128
+
+	// backlogReportEvery 是积压统计上报给浏览器面板的最小间隔。只在真有积压
+	// 时发，正常状态一条消息都不多。
+	backlogReportEvery = time.Second
+	// backlogReportMin 之下不报：几十毫秒的抖动不值得在面板上闪一下。
+	backlogReportMin = 50 * time.Millisecond
 
 	// videoDropLimit 是视频持续拥塞多久之后断开整个会话。一直丢帧说明浏览器
 	// 那边根本消费不动，留着只会让路由器一直读、一直丢。
@@ -82,6 +101,10 @@ var (
 type outFrame struct {
 	text bool
 	data []byte
+	// urgent 表示这条消息走优先队列：控制通道、数据报、光标与剪贴板。视频
+	// 堆积时不能把 Pong 和光标一起拖住，否则 RTT 会测出虚高、光标发涩，
+	// 码率自适应也会被自己的队列拖成误判。
+	urgent bool
 	// recycle 在写完（或确定不再写）之后调用，把整块缓冲还给池子。视频块走
 	// 池子：一帧 32MiB 按 64KiB 切，MIPS 小路由上每次分配都会加重 GC。
 	recycle func()
@@ -99,22 +122,46 @@ var framePool = sync.Pool{
 // sink 是单会话的 WebSocket 写队列。
 //
 // gorilla 不允许并发写，所以所有消息都进队列，由一个 goroutine 单独写出。
-// 队列按字节数与条数双重限制：视频可以丢，控制通道不能丢——后者超限直接
-// 结束会话，避免一条卡住的 WebSocket 把路由器的内存拖垮。
+// 队列按字节数、条数与「积压时长」三重限制：视频可以丢，控制通道不能丢——
+// 后者超限直接结束会话，避免一条卡住的 WebSocket 把路由器的内存拖垮。
 type sink struct {
-	ws   *websocket.Conn
-	out  chan outFrame
-	done chan struct{}
-	once sync.Once
+	ws     *websocket.Conn
+	out    chan outFrame
+	urgent chan outFrame
+	done   chan struct{}
+	once   sync.Once
 
 	mu     sync.Mutex
 	bytes  int
 	err    error
 	reason string
+
+	// 写出速率的指数滑动平均（字节/秒），用来把「积压字节数」换算成时长。
+	// 路由器的出口带宽未知也不必知道：浏览器实际吃掉多少，这里就测多少。
+	rate       float64
+	lastWrite  time.Time
+	lastReport time.Time
+	// reported 表示上一轮报的是「有积压」，用来在积压消失时补一条 0，
+	// 否则面板上的数字会停在最后一次读数上，看起来像一直在堵。
+	reported bool
 }
 
 func newSink(ws *websocket.Conn) *sink {
-	return &sink{ws: ws, out: make(chan outFrame, queueItems), done: make(chan struct{})}
+	return &sink{
+		ws:     ws,
+		out:    make(chan outFrame, queueItems),
+		urgent: make(chan outFrame, urgentQueueItems),
+		done:   make(chan struct{}),
+	}
+}
+
+// backlogLocked 把当前积压字节数换算成「按实测写出速率还要多久才能排完」。
+// 速率还没测出来时返回 0：会话刚开始队列本来就是空的，不该在这时丢帧。
+func (s *sink) backlogLocked() time.Duration {
+	if s.bytes <= 0 || s.rate < 1024 {
+		return 0
+	}
+	return time.Duration(float64(s.bytes) / s.rate * float64(time.Second))
 }
 
 // push 把一条消息放进队列。droppable 为 true 时队列满就返回 false，交给
@@ -122,6 +169,12 @@ func newSink(ws *websocket.Conn) *sink {
 func (s *sink) push(f outFrame, droppable bool) bool {
 	s.mu.Lock()
 	if s.err != nil {
+		s.mu.Unlock()
+		return false
+	}
+	// 视频先看积压时长：字节上限只是兜底，链路一慢，32MiB 的余量就变成
+	// 几十秒的延迟。丢整帧而不是丢半帧，浏览器靠 streamDrop 清掉组装状态。
+	if droppable && s.backlogLocked() > videoBacklogLimit {
 		s.mu.Unlock()
 		return false
 	}
@@ -136,8 +189,12 @@ func (s *sink) push(f outFrame, droppable bool) bool {
 	s.bytes += len(f.data)
 	s.mu.Unlock()
 
+	ch := s.out
+	if f.urgent {
+		ch = s.urgent
+	}
 	select {
-	case s.out <- f:
+	case ch <- f:
 		return true
 	default:
 		s.release(len(f.data))
@@ -185,28 +242,111 @@ func (s *sink) errReason() string {
 	return s.reason
 }
 
-// run 是唯一的写者，直到 done 关闭并排空队列。
+// run 是唯一的写者，直到 done 关闭并收尾。
 func (s *sink) run() {
 	defer s.close()
 	for {
+		// 先把优先队列排空再碰视频：视频正在堆的时候，一条 Pong 或光标引用
+		// 排在几百帧画面后面，RTT 就会被自己的队列测成几百毫秒。
+		if !s.flushUrgent() {
+			return
+		}
 		select {
+		case f := <-s.urgent:
+			if !s.write(f) {
+				return
+			}
 		case f := <-s.out:
 			if !s.write(f) {
 				return
 			}
 		case <-s.done:
-			for {
-				select {
-				case f := <-s.out:
-					if !s.write(f) {
-						return
-					}
-				default:
-					return
-				}
+			s.drainAfterStop()
+			return
+		}
+		s.reportBacklog()
+	}
+}
+
+// flushUrgent 排空优先队列。返回 false 表示写失败，调用方应当收尾。
+func (s *sink) flushUrgent() bool {
+	for {
+		select {
+		case f := <-s.urgent:
+			if !s.write(f) {
+				return false
 			}
+		default:
+			return true
 		}
 	}
+}
+
+// drainAfterStop 在会话结束后收尾：只把还没写的控制消息发出去，画面帧直接
+// 扔掉。
+//
+// 原实现会把队列里剩下的全部写完，于是 2MiB 积压（更早是 32MiB）在会话结束
+// 时被全速倒给浏览器，浏览器逐帧解码，等于把几十秒的旧画面当快进播一遍——
+// 比直接停在最后一帧更让人困惑，而且这期间浏览器忙在解码旧帧上。
+func (s *sink) drainAfterStop() {
+	for {
+		select {
+		case f := <-s.urgent:
+			if !s.write(f) {
+				return
+			}
+		case f := <-s.out:
+			if f.urgent {
+				if !s.write(f) {
+					return
+				}
+				continue
+			}
+			s.discard(f)
+		default:
+			return
+		}
+	}
+}
+
+// discard 放弃一条已经入队的消息，把名额与缓冲还回去。
+func (s *sink) discard(f outFrame) {
+	s.release(len(f.data))
+	if f.recycle != nil {
+		f.recycle()
+	}
+}
+
+// reportBacklog 每秒最多一次，把队列积压上报给浏览器面板。只在真有积压时
+// 发：正常状态一条消息都不多，出问题时面板上直接能看到「网关积压 N ms」，
+// 不用回路由器翻日志。
+func (s *sink) reportBacklog() {
+	s.mu.Lock()
+	now := time.Now()
+	if now.Sub(s.lastReport) < backlogReportEvery {
+		s.mu.Unlock()
+		return
+	}
+	s.lastReport = now
+	delay := s.backlogLocked()
+	queued := s.bytes
+	// 上一轮报过积压、这一轮没有：补一条 0，面板上的数字才会归零，不会停在
+	// 最后一次的读数上让人以为还在堵。
+	was := s.reported
+	s.reported = delay >= backlogReportMin
+	s.mu.Unlock()
+	if !s.reported && !was {
+		return
+	}
+	b, err := json.Marshal(map[string]any{
+		"type":      "stats",
+		"backlogMs": int(delay / time.Millisecond),
+		"queued":    queued,
+	})
+	if err != nil {
+		return
+	}
+	s.write(outFrame{text: true, data: b, urgent: true})
 }
 
 func (s *sink) write(f outFrame) bool {
@@ -222,12 +362,34 @@ func (s *sink) write(f outFrame) bool {
 	} else {
 		err = s.ws.WriteMessage(websocket.BinaryMessage, f.data)
 	}
+	if err == nil {
+		s.noteWritten(len(f.data))
+	}
 	s.release(len(f.data))
 	if err != nil {
 		s.fail(err)
 		return false
 	}
 	return true
+}
+
+// noteWritten 更新写出速率的滑动平均。间隔太短的相邻两帧测不准（一次
+// WriteMessage 可能只花几十微秒，推算出来的速率会虚高到没有意义），跳过。
+func (s *sink) noteWritten(n int) {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.lastWrite.IsZero() {
+		if dt := now.Sub(s.lastWrite).Seconds(); dt >= 0.002 {
+			inst := float64(n) / dt
+			if s.rate == 0 {
+				s.rate = inst
+			} else {
+				s.rate = s.rate*0.8 + inst*0.2
+			}
+		}
+	}
+	s.lastWrite = now
 }
 
 // close 用正常的关闭帧结束 WebSocket，让浏览器能读到原因。
@@ -298,19 +460,20 @@ func (r *relay) stop(reason string) {
 	r.stopOnce.Do(func() {
 		r.reason = reason
 		ended, _ := json.Marshal(map[string]any{"type": "ended", "reason": reason})
-		r.sink.push(outFrame{text: true, data: ended}, false)
+		r.sink.push(outFrame{text: true, data: ended, urgent: true}, false)
 		log.Printf("性能模式：会话 %d 结束：%s", r.sid, reason)
 		r.sink.stop(reason)
 	})
 }
 
-// sendJSON 往浏览器发一条文本消息（pong 之类）。
+// sendJSON 往浏览器发一条文本消息（pong 之类）。走优先队列：控制消息不该
+// 排在几百帧画面后面。
 func (r *relay) sendJSON(v any) {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return
 	}
-	r.sink.push(outFrame{text: true, data: b}, false)
+	r.sink.push(outFrame{text: true, data: b, urgent: true}, false)
 }
 
 // endReason 返回会话结束的原因，供写会话记录与审计用。
@@ -389,23 +552,35 @@ func (r *relay) forward(rd io.Reader, lane uint8, seq uint32, droppable bool) {
 	if timed && droppable {
 		defer r.untrack(rs)
 	}
-	buf := make([]byte, downChunk)
 	for {
 		if timed && droppable {
 			_ = rs.SetReadDeadline(time.Now().Add(streamIdle))
 		}
-		n, err := rd.Read(buf)
+		// 直接读进转发缓冲的头部之后，省掉「先读到临时 buf、再拷进池子」这
+		// 一遍：60 帧每秒就是每秒 60 次 64KiB 分配加 60 次拷贝，在 MIPS 路由
+		// 上足够把 GC 拖出可见的抖动。
+		fp := framePool.Get().(*[]byte)
+		buf := (*fp)[:downHeader+downChunk]
+		n, err := rd.Read(buf[downHeader:])
 		if n > 0 {
-			if !r.pushStream(lane, seq, 0, buf[:n], droppable) {
+			if !r.pushBlock(lane, seq, 0, buf[:downHeader+n], fp, droppable) {
+				framePool.Put(fp)
 				// 半帧已经在路上了，必须让浏览器把这条流的组装状态清掉，
-				// 否则它会一直等一个永远不来的结尾。
-				r.pushStream(lane, seq, streamDrop|streamFin, nil, true)
+				// 否则它会一直等一个永远不来的结尾。这条标记不能跟着丢：
+				// 它只有 7 字节，走优先队列，不受积压判断影响。
+				r.pushStream(lane, seq, streamDrop|streamFin, nil, false)
 				if timed {
 					rs.CancelRead(0)
 				}
 				r.noteDrop()
 				return
 			}
+			// 成功送出一帧说明链路还在动，持续拥塞的计时重新开始。
+			if droppable {
+				r.dropSince.Store(0)
+			}
+		} else {
+			framePool.Put(fp)
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -423,18 +598,29 @@ func (r *relay) forward(rd io.Reader, lane uint8, seq uint32, droppable bool) {
 	}
 }
 
-// pushStream 发一块下行流数据。flags 为 0 表示这是流中间的普通块。
+// pushBlock 发一块已经装好负载的下行流帧，头 7 字节留给本函数填。
 //
-// 缓冲从池子取，队列满被丢弃时立刻归还；成功入队的由 sink 在写完后归还。
-func (r *relay) pushStream(lane uint8, seq uint32, flags uint8, data []byte, droppable bool) bool {
-	fp := framePool.Get().(*[]byte)
-	buf := (*fp)[:downHeader+len(data)]
+// fp 是这块缓冲在池子里的引用：入队成功后由 sink 在写完（或丢弃）时归还。
+func (r *relay) pushBlock(lane uint8, seq uint32, flags uint8, buf []byte, fp *[]byte, droppable bool) bool {
 	buf[0] = frameDownStream
 	buf[1] = lane
 	binary.LittleEndian.PutUint32(buf[2:6], seq)
 	buf[6] = flags
+	// 视频是唯一可丢的通道，也就是唯一「不紧急」的：控制、光标、剪贴板都要
+	// 插到画面前面去，否则 RTT 会被自己的视频队列测成几百毫秒。
+	f := outFrame{data: buf, urgent: !droppable, recycle: func() { framePool.Put(fp) }}
+	return r.sink.push(f, droppable)
+}
+
+// pushStream 发一条小负载的下行流帧（流结束标志、丢帧标记）。
+func (r *relay) pushStream(lane uint8, seq uint32, flags uint8, data []byte, droppable bool) bool {
+	if len(data) > downChunk {
+		return false
+	}
+	fp := framePool.Get().(*[]byte)
+	buf := (*fp)[:downHeader+len(data)]
 	copy(buf[downHeader:], data)
-	if !r.sink.push(outFrame{data: buf, recycle: func() { framePool.Put(fp) }}, droppable) {
+	if !r.pushBlock(lane, seq, flags, buf, fp, droppable) {
 		framePool.Put(fp)
 		return false
 	}
@@ -460,7 +646,7 @@ func (r *relay) readDatagrams(ctx context.Context) {
 			f[0] = frameDownDatagram
 			f[1] = kindControlDatagram
 			copy(f[datagramHeader:], sealed)
-			if !r.sink.push(outFrame{data: f}, false) {
+			if !r.sink.push(outFrame{data: f, urgent: true}, false) {
 				return
 			}
 		case <-ctx.Done():
