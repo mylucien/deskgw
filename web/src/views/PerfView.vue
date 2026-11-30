@@ -210,6 +210,16 @@
       </p>
 
       <!-- 顶栏隐藏后，导航与账号入口都在这儿。 -->
+      <div class="p-div">传输诊断</div>
+      <div class="seg seg1">
+        <button :disabled="wtBusy || state !== 'ready'" @click="testWT">
+          {{ wtBusy ? '正在测试…' : '测试 WebTransport' }}
+        </button>
+      </div>
+      <p class="p-note">
+        {{ wtText || '查一下这台浏览器能否直接连网关的 HTTP/3 端点：数据报能不能往返、双向流能不能通。不影响当前会话。' }}
+      </p>
+
       <div class="p-div">账号</div>
       <div class="p-account">
         <span class="p-nm">{{ userName }}<i v-if="userRole" class="p-role">{{ userRole }}</i></span>
@@ -231,6 +241,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { useRouter } from 'vue-router'
 import { perfSession, closePerf } from '../perf'
 import { connectPerf } from '../perf/client'
+import { probeWebTransport } from '../perf/wtcheck'
 import type { PerfConnection, PerfReady, PerfStats } from '../perf/client'
 import type { DisplayInfo, HostEvent, InputEvent, QualitySettings } from '../perf/messages'
 import { post } from '../api'
@@ -483,6 +494,27 @@ function setJitter(k: Jitter) {
   try { localStorage.setItem('deskgw.perfJitter', k) } catch { /* 隐私模式忽略 */ }
   conn?.setSmooth(k === 'smooth')
   refocus()
+}
+
+// WebTransport 诊断：结论只用来决定要不要往那个方向走，不影响当前会话。
+const wtBusy = ref(false)
+const wtText = ref('')
+
+async function testWT() {
+  if (wtBusy.value) return
+  wtBusy.value = true
+  wtText.value = '正在连接 WebTransport…'
+  try {
+    const r = await probeWebTransport(location.hostname)
+    if (r.ok) {
+      wtText.value = `WebTransport 可用：数据报往返 ${r.rtt ?? '—'} ms${r.stream ? '，双向流正常' : '，双向流没有回显'}。`
+    } else {
+      wtText.value = 'WebTransport 不可用：' + (r.error || '未知原因')
+    }
+  } finally {
+    wtBusy.value = false
+    refocus()
+  }
 }
 
 function setQuality(key: QualityKey) {

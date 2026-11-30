@@ -74,6 +74,10 @@ type Server struct {
 	// onOnline 在每次被控端接入（含重连）时被调用，上层用它刷新「最近在线」。
 	onOnline func(code uint32, name, os string, lastSeen int64)
 
+	// wt 是浏览器侧的 WebTransport 验证端点（另一个 UDP 端口）。没有启用或
+	// 端口被占时为 nil。
+	wt *WTServer
+
 	// conns 记录每个控制码当前挂在哪条 QUIC 连接上，用于发 Incoming 与收掉
 	// 同一台主机的旧连接：浏览器直接关标签或切换网络时，旧连接可能残留到空闲超时。
 	cmu   sync.Mutex
@@ -277,11 +281,19 @@ func New(cfg config.Config) (*Server, error) {
 		pc.Close()
 		return nil, fmt.Errorf("启动 QUIC 监听: %w", err)
 	}
-	return &Server{
+	srv := &Server{
 		cfg: cfg, ln: ln, addr: pc.LocalAddr().String(),
 		reg: newRegistry(), fp: fp, id: id, lim: newLimiter(),
 		stop: make(chan struct{}), conns: map[uint32]*hostConn{},
-	}, nil
+	}
+	// WebTransport 只用于浏览器侧的连通性验证（另一个 UDP 端口、另一张短命
+	// 证书），起不来不影响被控端接入，所以这里降级成警告。
+	if wts, werr := newWTServer(cfg); werr != nil {
+		log.Printf("警告: WebTransport 验证端点未启动（%s）: %v", cfg.PerfWTListen, werr)
+	} else {
+		srv.wt = wts
+	}
+	return srv, nil
 }
 
 // Fingerprint 返回证书指纹，需要写进每台被控端的 server_fp。
@@ -293,6 +305,27 @@ func (s *Server) Identity() string { return identityPublic(s.id) }
 
 // Listen 返回实际的监听地址。
 func (s *Server) Listen() string { return s.addr }
+
+// WTListen 返回 WebTransport 验证端点的监听地址；没启用时为空。
+func (s *Server) WTListen() string {
+	if s.wt == nil {
+		return ""
+	}
+	return s.wt.addr
+}
+
+// WTHashes 返回当前 WebTransport 证书的 SHA-256（base64）与到期时间。
+//
+// 浏览器连 WebTransport 时走 serverCertificateHashes：自签证书不被信任链接受，
+// 但把叶子证书的哈希直接给浏览器就行（要求 ECDSA、当下有效、有效期 ≤ 14 天，
+// 见 wtCert）。
+func (s *Server) WTHashes() ([]string, time.Time, bool) {
+	if s.wt == nil {
+		return nil, time.Time{}, false
+	}
+	hashes, notAfter := s.wt.hashes()
+	return hashes, notAfter, len(hashes) > 0
+}
 
 // OnPeerKey 设置「学到被控端公钥」的回调。code 是主机 id（批准之后控制码
 // 就等于它）。必须在 Start 之前调用。
@@ -318,6 +351,9 @@ func (s *Server) OnOnline(fn func(code uint32, name, os string, lastSeen int64))
 func (s *Server) Start() {
 	go s.accept()
 	go s.reapLoop()
+	if s.wt != nil {
+		s.wt.start()
+	}
 }
 
 // Close 停止监听并断开所有在线被控端。
@@ -326,6 +362,9 @@ func (s *Server) Close() error {
 	s.once.Do(func() {
 		close(s.stop)
 		err = s.ln.Close()
+		if s.wt != nil {
+			_ = s.wt.close()
+		}
 		s.cmu.Lock()
 		for code, hc := range s.conns {
 			_ = hc.conn.CloseWithError(1, "server shutting down")

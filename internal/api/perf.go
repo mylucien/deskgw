@@ -1,6 +1,7 @@
 package api
 
 import (
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -115,6 +116,40 @@ func (s *Server) perfWebSocket(w http.ResponseWriter, r *http.Request) {
 	sess := fromContext(r.Context())
 	s.perfConsole.Serve(w, r, perfgw.ConsoleClient{
 		UserID: sess.UserID, Username: sess.Username, ClientIP: clientIP(r),
+	})
+}
+
+// perfWTHashes 返回 WebTransport 验证端点的地址、路径与证书哈希。
+//
+// 浏览器连自签服务必须走 serverCertificateHashes：把当前叶子证书的 SHA-256
+// 交给它，就不需要受信任的证书链。哈希每次现取，所以网关在后台换证对前端是
+// 透明的（证书 13 天一轮）。
+func (s *Server) perfWTHashes(w http.ResponseWriter, _ *http.Request) {
+	if s.perf == nil {
+		ok(w, map[string]any{"enabled": false})
+		return
+	}
+	hashes, notAfter, available := s.perf.WTHashes()
+	if !available {
+		ok(w, map[string]any{"enabled": false})
+		return
+	}
+	list := make([]map[string]any, 0, len(hashes))
+	for _, h := range hashes {
+		list = append(list, map[string]any{"algorithm": "sha-256", "value": h})
+	}
+	// 端口单独给出来：浏览器要连的是 https://<主机>:<WT 端口>/perf/wt-echo，
+	// 与页面本身的 8443 不是一个端口。
+	port := 0
+	if _, p, err := net.SplitHostPort(s.perf.WTListen()); err == nil {
+		port, _ = strconv.Atoi(p)
+	}
+	ok(w, map[string]any{
+		"enabled":    true,
+		"port":       port,
+		"path":       "/perf/wt-echo",
+		"expires_at": notAfter.Unix(),
+		"hashes":     list,
 	})
 }
 

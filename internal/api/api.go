@@ -129,6 +129,7 @@ func New(db *sql.DB, mgr *auth.Manager, cfg config.Config, perf *perfgw.Server) 
 		r.Get("/api/hosts", s.myHosts)
 		r.Post("/api/sessions", s.createSession)
 		r.Post("/api/perf/ticket", s.perfTicket)
+		r.Get("/api/perf/wt-hashes", s.perfWTHashes)
 
 		r.Route("/api/files", func(r chi.Router) {
 			r.Post("/token", s.createFileToken)
