@@ -404,10 +404,12 @@ func (l *limitListener) Accept() (net.Conn, error) {
 	return &limitConn{Conn: c, release: func() { <-l.sem }}, nil
 }
 
-// notsentLowatBytes 是内核发送队列里允许「还没发出去」的字节数。128KiB 在
-// 8Mbps 下约 130ms，正好落在应用层 200ms 积压阈值之内：先让内核把住，
-// 应用层再兜一道。详见 notsent_linux.go。
-const notsentLowatBytes = 128 << 10
+// notsentLowatBytes 是内核发送队列里允许「还没发出去」的字节数。
+//
+// 128KiB 太紧：慢一点的客户端上内核队列一满，WriteMessage 就立刻阻塞，
+// 应用层队列跟着涨，反而把「内核里藏着几 MB」换成了「应用层被塞满」。512KiB
+// 在 8Mbps 下约 0.5 秒，既压住了延迟，也不会让一次大关键帧就把写卡住。
+const notsentLowatBytes = 512 << 10
 
 // limitConn 只在首次 Close 时归还名额：http.Server 与上层可能重复关闭同一条连接，
 // 重复归还会把信号量下溢成负数，容量的语义就废了。

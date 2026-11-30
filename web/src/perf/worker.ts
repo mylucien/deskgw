@@ -58,6 +58,15 @@ interface DecoderState {
    * 那个参考帧编出来的，序号接不上也不能当缺口，收到就从头解。
    */
   resync: boolean
+  /**
+   * 等待队列被清空过，必须等下一个关键帧重建解码器。
+   *
+   * 与 resync 的区别：resync 是「被控端从我们手里的参考帧接着编」，下一帧
+   * 序号不连续但可以直接解；needKey 是「参考链已经断了」，只能从关键帧重来。
+   */
+  needKey: boolean
+  /** 最近一次成功提交解码的时刻，tick 用它判断画面是不是卡住了。 */
+  progressAt: number
 }
 const decoders = new Map<number, DecoderState>()
 
@@ -66,9 +75,16 @@ let lastAck = new Map<number, { seq: number; arrived: number }>()
 
 // 解码器积压超过这个数就不再喂新帧：解不过来还继续塞，只会让每一帧都比
 // 真实时间晚得更多，而画面看起来「一直慢半拍」。
-const MAX_DECODE_QUEUE = 3
-// 一帧在待解码队列里躺超过这个时长，解出来也已经是过去式，直接跳到关键帧。
-const STALE_FRAME_US = 400_000
+//
+// 取 12 而不是 3：软解、手机、以及刚从一段积压里恢复时，队列瞬时到 4-6 是
+// 常态，阈值 3 会不停触发「清空 + 请求关键帧」；而关键帧最大，最容易被网关
+// 判成超限丢掉，于是浏览器永远等不到可解的帧——画面黑着，最后掉线。
+const MAX_DECODE_QUEUE = 12
+// 一帧在待解码队列里躺超过这个时长才认为「解出来也是过去式」。
+//
+// 400ms 对慢链路太苛刻：网关一旦多排了半秒，每帧都被判过期、每帧都跳关键帧，
+// 等于自己把画面彻底锁死。1.5 秒只放过真正积压的情况。
+const STALE_FRAME_US = 1_500_000
 
 // 每 500ms 向被控端报一次各路画面的收帧情况，驱动它调码率。上游 pack 之间
 // 隔 15ms 且有更晚的包越过就算「卡住」（等重传）；浏览器侧看不到 QUIC 重传，
@@ -236,7 +252,11 @@ function onDownStream(u8: Uint8Array) {
     r.frames++
     r.stalled++
     const st = decoders.get(stream)
-    if (st) sendLost(st)
+    if (st && !sendLost(st) && !st.lastSeq) {
+      // 还没解出过任何一帧，报 Lost 没有参考点可用：直接等关键帧重建。
+      st.expected = null
+      st.needKey = true
+    }
     askKeyframe()
     return
   }
@@ -352,12 +372,17 @@ async function handleVideo(stream: number, unit: Uint8Array, arrived: number) {
   }
   const st = decoderState(h.stream, h.width, h.height)
   if (st.pending.size >= 24) {
-    // 缺的帧一直没补上：丢掉积压，等下一个关键帧。
+    // 缺的帧一直没补上：丢掉积压，等下一个关键帧重建。这里必须置 needKey，
+    // 只清空并把 expected 置空的话，解码器还在、没有分支再设回来，画面就
+    // 永久停住了。
     st.pending.clear()
     st.expected = null
+    st.needKey = true
     askKeyframe()
   }
   st.pending.set(h.seq, { seq: h.seq, key: h.key, ts: h.captureUs, arrived, data: plain.subarray(h.headerLen) })
+  // 刚开始等（还没解出过帧）时用它作为看门狗的起点。
+  if (!st.progressAt) st.progressAt = arrived
   drain(st)
 }
 
@@ -373,7 +398,7 @@ function decoderState(stream: number, width: number, height: number): DecoderSta
   if (!st) {
     st = {
       decoder: null, expected: null, pending: new Map(),
-      lastSeq: 0, stream, width, height, codec: '', submitAt: 0, resync: false,
+      lastSeq: 0, stream, width, height, codec: '', submitAt: 0, resync: false, needKey: false, progressAt: 0,
     }
     decoders.set(stream, st)
   }
@@ -424,30 +449,67 @@ function ensureDecoder(st: DecoderState, sample: Uint8Array): boolean {
   return true
 }
 
-function onDecoderError(st: DecoderState, e: any) {
-  stats.decodeErrors++
-  console.warn('[perf] 解码器出错', e)
+/** 关掉解码器，下一次 ensureDecoder 会按新的关键帧重新配。 */
+function dropDecoder(st: DecoderState) {
   try {
     st.decoder?.close()
   } catch {
     /* 已经关了 */
   }
   st.decoder = null
+  st.codec = ''
+}
+
+function onDecoderError(st: DecoderState, e: any) {
+  stats.decodeErrors++
+  console.warn('[perf] 解码器出错', e)
+  dropDecoder(st)
   st.pending.clear()
   st.expected = null
-  // 解码器重建必须从关键帧开始，那条路自己会定起点，别让 resync 抢先。
+  // 解码器重建必须从关键帧开始。
+  st.needKey = true
   st.resync = false
   askKeyframe()
 }
 
 function drain(st: DecoderState) {
-  // 解码端背压：积压超过三帧说明这一侧跟不上（软解、主线程卡、刚才一阵
-  // 积压）。继续往里喂，输出只会越来越晚；清掉等待队列，从关键帧重新开始。
-  if (st.decoder && st.decoder.decodeQueueSize > MAX_DECODE_QUEUE) {
-    st.pending.clear()
-    st.expected = null
-    askKeyframe()
-    return
+  // 解码端背压：这一侧跟不上时**只暂停喂帧**，不动等待队列。
+  //
+  // 原来这里会清空队列并把 expected 置成 null，但后面没有任何分支再把它设
+  // 回来（解码器还在，走不到初始化那条路），于是画面永久停在最后一帧——这
+  // 是 0.3.42 之后「卡住然后掉线」的直接原因。解码队列排空后自然接着喂。
+  if (st.decoder && st.decoder.decodeQueueSize > MAX_DECODE_QUEUE) return
+
+  // 参考链断过（丢帧风暴、关键帧没等到、解码器重建失败）：只能从下一个
+  // 关键帧重来。中间帧硬喂进去只会花屏或直接报错。
+  if (st.decoder && st.expected === null && !st.resync && !st.needKey) {
+    // 兜底：起点被清掉却没人标记重建。宁可多等一个关键帧，也别让画面永久
+    // 停在最后一帧——这是最容易被忽略、也最难从面板上看出来的一种卡死。
+    st.needKey = true
+  }
+  if (st.needKey) {
+    let key: Waiting | null = null
+    for (const f of st.pending.values()) {
+      if (f.key && (!key || f.seq < key.seq)) key = f
+    }
+    if (!key) {
+      // 等关键帧期间攒太多就丢掉，别把内存吃满。
+      if (st.pending.size > 48) st.pending.clear()
+      // 被控端可能因为画面静止而不主动补关键帧，定时催一次（内部有 500ms 节流）。
+      askKeyframe()
+      return
+    }
+    for (const seq of [...st.pending.keys()]) {
+      if (seq < key.seq) st.pending.delete(seq)
+    }
+    dropDecoder(st)
+    if (!ensureDecoder(st, key.data)) {
+      st.pending.clear()
+      return
+    }
+    st.expected = key.seq
+    st.needKey = false
+    st.resync = false
   }
 
   if (!st.decoder) {
@@ -487,13 +549,10 @@ function drain(st: DecoderState) {
       if (f.key && f.seq > st.expected + 3 && (jump < 0 || f.seq < jump)) jump = f.seq
       if (f.seq > st.expected) newer = true
     }
-    // 该来的那一帧没来、后面的却到了：告诉被控端这一帧不用等了。
-    //
-    // 网关会整帧丢弃画面（它只搬密文，不参与确认），丢掉的帧永远不会被
-    // 确认，被控端的在途窗口很快被这些帧占满、编码器停摆——画面冻住、
-    // 几十秒后判失联。Lost 让它在途的这些帧作废，从我们有的参考帧恢复。
-    // 报出去之后等待队列已经清空，这一轮就不用再挑了。
-    if (newer && sendLost(st)) return
+    // 只有「该来的那一帧确实不在、后面却到了」才是缺口。原来只要后面有帧
+    // 就报 Lost——正常批量到达时也成立，于是每 400ms 让被控端作废一次在途
+    // 窗口，编码器一直在重编，下行几乎不出帧。
+    if (newer && !st.pending.has(st.expected) && sendLost(st)) return
     if (jump >= 0) st.expected = jump
   }
 
@@ -502,11 +561,13 @@ function drain(st: DecoderState) {
     if (!f) break
     st.pending.delete(f.seq)
     if (!st.decoder) break
-    // 太晚的帧不发：解出来的画面已经是几百毫秒前的，白白占住解码器，还会
-    // 把后面的帧一起往后拖。整段丢掉，从关键帧重来。
+    // 太晚的帧不发：解出来的画面已经是过去式，白白占住解码器，还会把后面
+    // 的帧一起往后拖。整段丢掉，从关键帧重来（needKey 有明确的恢复路径，
+    // 只把 expected 置空会让画面永久停住）。
     if (f.arrived && nowUs() - f.arrived > STALE_FRAME_US) {
       st.pending.clear()
       st.expected = null
+      st.needKey = true
       askKeyframe()
       return
     }
@@ -522,6 +583,7 @@ function drain(st: DecoderState) {
       return
     }
     st.lastSeq = f.seq
+    st.progressAt = nowUs()
     st.expected++
   }
 }
@@ -541,15 +603,19 @@ function sendAck(seq: number, arrived: number, stream: number) {
  * 的约定要重复报，它才敢确认我们是真等不到而不是还在路上；这里按时间节流，
  * 不跟着每一帧刷。
  */
-const LOST_EVERY_US = 400_000
+const LOST_EVERY_US = 1_000_000
 const lostAt = new Map<number, number>()
 
 function sendLost(st: DecoderState): boolean {
+  // lastSeq 为 0 表示还一帧都没解出来，没有可用的参考点：报 Lost 让被控端
+  // 从 0 之后全部作废，代价极大却没有收益。这时只该求关键帧。
+  if (!st.lastSeq) return false
   const now = nowUs()
   if (now - (lostAt.get(st.stream) || 0) < LOST_EVERY_US) return false
   lostAt.set(st.stream, now)
   st.pending.clear()
   st.expected = null
+  st.needKey = false
   st.resync = true
   sendDatagram(encodeLost(st.lastSeq, st.stream))
   return true
@@ -711,6 +777,19 @@ function tick() {
 
   const now = performance.now()
   adaptBitrate(now)
+
+  // 卡死兜底：等待队列里有帧、却两秒没有任何进展，说明状态卡住了（起点
+  // 丢了、解码器哑了、或者一直在等一个不会来的缺口）。标记重建并强求关键帧。
+  const stuckCut = nowUs() - 2_000_000
+  for (const st of decoders.values()) {
+    if (st.pending.size > 0 && st.progressAt > 0 && st.progressAt < stuckCut) {
+      st.expected = null
+      st.needKey = true
+      st.progressAt = nowUs()
+      askKeyframe(true)
+      console.warn('[perf] 画面两秒没有进展，重建解码器')
+    }
+  }
 
   // 解码队列取所有画面里最深的一条：面板上看的是「最糟的那一路」。
   let decQueue = 0
