@@ -40,7 +40,15 @@ export interface PerfStats {
 export interface PerfHandlers {
   onReady?: (r: PerfReady) => void
   onEvent?: (e: HostEvent) => void
+  /** 只在「画布留在主线程」的退路里收到；Worker 自己画时不会有这一路。 */
   onVideo?: (frame: VideoFrame) => void
+  /**
+   * 画面的原始尺寸变了。Worker 里直接画时主线程看不到 VideoFrame，光标缩放
+   * 与分辨率显示都靠这条；老路上由 onVideo 自己更新。
+   */
+  onFrameSize?: (w: number, h: number) => void
+  /** 第一帧已经画出来了：撤掉「正在等画面」的遮罩。 */
+  onFirstFrame?: () => void
   onStats?: (s: PerfStats) => void
   /**
    * 网关写队列的积压时长。网关每秒最多报一次、且只在积压超过 50ms 时报，
@@ -71,6 +79,11 @@ export interface PerfConnection {
   sendSettings(quality: QualitySettings): void
   /** 把一段文本推到被控端的剪贴板（大块通道）。 */
   sendClipboard(text: string): void
+  /**
+   * 抖动缓冲开关。开着是「按采集时间匀速出帧」，多几十毫秒延迟但画面平稳；
+   * 关着是「解出来就画」。默认关，选择存在页面里。
+   */
+  setSmooth(on: boolean): void
   /**
    * 粘贴：先把文本推到大块通道，等它真的写进 WebSocket 之后再补一次 Ctrl+V。
    * 剪贴板走大块流、按键走控制流，两条流之间没有先后保证，直接连着发偶尔会
@@ -130,7 +143,14 @@ function isVideoFrame(buf: ArrayBuffer): boolean {
   return u8[0] === 0x01 && u8[1] >= 2
 }
 
-export function connectPerf(wsPath: string, hostId: number, h: PerfHandlers, display = 0): PerfConnection {
+export function connectPerf(
+  wsPath: string,
+  hostId: number,
+  h: PerfHandlers,
+  display = 0,
+  canvas: HTMLCanvasElement | null = null,
+  smooth = false,
+): PerfConnection {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
   const ws = new WebSocket(proto + '//' + location.host + wsPath)
   ws.binaryType = 'arraybuffer'
@@ -220,6 +240,25 @@ export function connectPerf(wsPath: string, hostId: number, h: PerfHandlers, dis
 
   function startWorker(keys: any) {
     worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' })
+    /**
+     * 把画布所有权交给 Worker：解码后直接画，主线程不参与每一帧。
+     *
+     * 主线程同时还在跑 Vue 面板（统计每秒刷新）、自绘光标、输入处理，一卡就会
+     * 表现在画面上。转过去之后渲染和这些彻底解耦。
+     *
+     * `transferControlToOffscreen()` 一个画布只能调一次，重连时页面会换一个新的
+     * canvas 元素（见 PerfView 的 canvasGen）；万一是老浏览器、或这个画布已经被
+     * 转过，退回「Worker 转帧、主线程画」，功能不受影响。
+     */
+    let offscreen: OffscreenCanvas | null = null
+    const cv = canvas as (HTMLCanvasElement & { transferControlToOffscreen?: () => OffscreenCanvas }) | null
+    if (cv && typeof cv.transferControlToOffscreen === 'function') {
+      try {
+        offscreen = cv.transferControlToOffscreen()
+      } catch {
+        offscreen = null
+      }
+    }
     worker.onmessage = (ev: MessageEvent) => {
       const m = ev.data
       switch (m?.type) {
@@ -229,6 +268,7 @@ export function connectPerf(wsPath: string, hostId: number, h: PerfHandlers, dis
             worker.postMessage({ type: 'settings', quality: pendingQuality })
             pendingQuality = null
           }
+          worker.postMessage({ type: 'smooth', on: smooth })
           for (const buf of backlog.splice(0)) worker!.postMessage({ type: 'frame', data: buf }, [buf])
           videoBacklog = 0
           break
@@ -250,6 +290,12 @@ export function connectPerf(wsPath: string, hostId: number, h: PerfHandlers, dis
         case 'video':
           h.onVideo?.(m.frame)
           break
+        case 'frame-size':
+          h.onFrameSize?.(m.w | 0, m.h | 0)
+          break
+        case 'first-frame':
+          h.onFirstFrame?.()
+          break
         case 'event':
           h.onEvent?.(m.event as HostEvent)
           break
@@ -270,7 +316,7 @@ export function connectPerf(wsPath: string, hostId: number, h: PerfHandlers, dis
           break
       }
     }
-    worker.postMessage({ type: 'start', keys })
+    worker.postMessage({ type: 'start', keys, canvas: offscreen }, offscreen ? [offscreen] : [])
   }
 
   ws.onopen = () => {
@@ -394,6 +440,9 @@ export function connectPerf(wsPath: string, hostId: number, h: PerfHandlers, dis
     sendSettings(quality: QualitySettings) {
       if (workerReady && worker) worker.postMessage({ type: 'settings', quality })
       else pendingQuality = quality
+    },
+    setSmooth(on: boolean) {
+      if (workerReady && worker) worker.postMessage({ type: 'smooth', on })
     },
     close: shutdown,
   }
