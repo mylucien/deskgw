@@ -64,6 +64,8 @@ interface DecoderState {
   needKey: boolean
   /** 最近一次要关键帧的时刻，用来在请求被忽略时升级成强制请求。 */
   askedKeyAt: number
+  /** 观察到「该来的那帧没来、后面的却到了」的起始时刻；0 表示没有缺口。 */
+  gapSince: number
   /** 最近一次成功提交解码的时刻，tick 用它判断画面是不是卡住了。 */
   progressAt: number
 }
@@ -79,6 +81,17 @@ let lastAck = new Map<number, { seq: number; arrived: number }>()
 // 常态，阈值 3 会不停触发「清空 + 请求关键帧」；而关键帧最大，最容易被网关
 // 判成超限丢掉，于是浏览器永远等不到可解的帧——画面黑着，最后掉线。
 const MAX_DECODE_QUEUE = 12
+
+/**
+ * 缺口要等这么久才认定（微秒）。
+ *
+ * 视频帧各走一条 QUIC 单向流，后一帧先到完完全正常：一条大关键帧要几十个
+ * 分块，期间后面的 P 帧早就到了。300ms 足够覆盖同城 4G 的乱序窗口；等不到
+ * 才说明真丢了。
+ */
+const GAP_WAIT_US = 300_000
+/** 缺口里没有可用关键帧时，再等这么久才报 Lost（放开被控端的在途窗口）。 */
+const GAP_LOST_US = 900_000
 // 一帧在待解码队列里躺超过这个时长才认为「解出来也是过去式」。
 //
 // 400ms 对慢链路太苛刻：网关一旦多排了半秒，每帧都被判过期、每帧都跳关键帧，
@@ -387,6 +400,7 @@ async function handleVideo(stream: number, unit: Uint8Array, arrived: number) {
     st.pending.clear()
     st.expected = null
     st.needKey = true
+    st.gapSince = 0
     askKeyframe()
   }
   st.pending.set(h.seq, { seq: h.seq, key: h.key, ts: h.captureUs, arrived, data: plain.subarray(h.headerLen) })
@@ -408,7 +422,7 @@ function decoderState(stream: number, width: number, height: number): DecoderSta
     st = {
       decoder: null, expected: null, pending: new Map(),
       lastSeq: 0, stream, width, height, codec: '', submitAt: 0, needKey: false,
-      progressAt: 0, askedKeyAt: 0,
+      progressAt: 0, askedKeyAt: 0, gapSince: 0,
     }
     decoders.set(stream, st)
   }
@@ -537,8 +551,11 @@ function drain(st: DecoderState) {
     st.askedKeyAt = 0
   }
 
-  // 后面的关键帧可以跳过缺口：被控端放弃了那几帧，等下去只会越来越晚。
-  // 有多个候选时取最小的，中间还能解的帧不白扔。
+  // 缺口判定必须带等待：每一帧各占一条 QUIC 单向流，后一帧先收齐是常态
+  // （1080p 的 P 帧比大关键帧先到完），一看到「后面的到了、前面的还没到」就
+  // 报 Lost 等于每秒误报一次：被控端不停地作废在途窗口、重编，控制端要么花屏
+  // 要么等关键帧，看起来就是「经常马赛克、一直不流畅」。真正的缺口要等一会
+  // 儿才成立；而已经收到关键帧的缺口直接跳过去即可（关键帧自带参考链）。
   if (st.expected !== null) {
     let jump = -1
     let newer = false
@@ -546,11 +563,20 @@ function drain(st: DecoderState) {
       if (f.key && f.seq > st.expected + 3 && (jump < 0 || f.seq < jump)) jump = f.seq
       if (f.seq > st.expected) newer = true
     }
-    // 只有「该来的那一帧确实不在、后面却到了」才是缺口。原来只要后面有帧
-    // 就报 Lost——正常批量到达时也成立，于是每 400ms 让被控端作废一次在途
-    // 窗口，编码器一直在重编，下行几乎不出帧。
-    if (newer && !st.pending.has(st.expected) && sendLost(st)) return
-    if (jump >= 0) st.expected = jump
+    if (!newer || st.pending.has(st.expected)) {
+      st.gapSince = 0
+    } else {
+      const now = nowUs()
+      if (!st.gapSince) st.gapSince = now
+      const waited = now - st.gapSince
+      if (waited > GAP_WAIT_US && jump >= 0) {
+        // 缺的那几帧不等了：跳到后面的关键帧，迟到的帧由后续 ack 顺带释放。
+        st.expected = jump
+        st.gapSince = 0
+      } else if (wait >= GAP_LOST_US && sendLost(st)) {
+        return
+      }
+    }
   }
 
   while (st.expected !== null) {
@@ -566,6 +592,7 @@ function drain(st: DecoderState) {
       st.pending.clear()
       st.expected = null
       st.needKey = true
+      st.gapSince = 0
       askKeyframe()
       return
     }
@@ -613,6 +640,7 @@ function sendLost(st: DecoderState): boolean {
   lostAt.set(st.stream, now)
   st.pending.clear()
   st.expected = null
+  st.gapSince = 0
   // 只放开在途窗口，不放宽解码条件：被控端可能用长期参考帧补一帧增量帧，
   // 而那个参考帧早就不在浏览器的 DPB 里，硬解就是满屏马赛克。等关键帧。
   st.needKey = true
