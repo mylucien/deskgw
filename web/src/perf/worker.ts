@@ -439,6 +439,14 @@ function ensureDecoder(st: DecoderState, sample: Uint8Array): boolean {
   }
   const codec = avcCodecString(sample)
   if (!codec) return false
+  const base = {
+    codec,
+    codedWidth: st.width || 1920,
+    codedHeight: st.height || 1080,
+    optimizeForLatency: true,
+    avc: { format: 'annexb' },
+  }
+  probeDecode(base)
   let dec: any
   try {
     dec = new VD({
@@ -456,13 +464,14 @@ function ensureDecoder(st: DecoderState, sample: Uint8Array): boolean {
       },
       error: (e: any) => onDecoderError(st, e),
     })
-    dec.configure({
-      codec,
-      codedWidth: st.width || 1920,
-      codedHeight: st.height || 1080,
-      optimizeForLatency: true,
-      avc: { format: 'annexb' },
-    })
+    // 先要硬件：Windows/安卓上有些机器默认会落到软解，给了提示才会挑硬解。
+    // 它只是「偏好」，没有硬解时浏览器自己退回软件解码，不会因此失败；真失败
+    // 了（个别驱动的硬解配置不认），下面用默认值再来一次。
+    try {
+      dec.configure({ ...base, hardwareAcceleration: 'prefer-hardware' })
+    } catch {
+      dec.configure(base)
+    }
   } catch (e) {
     st.decoder = null
     postOnce('decode-config', { type: 'fatal', message: '解码器初始化失败：' + String(e) })
@@ -471,6 +480,33 @@ function ensureDecoder(st: DecoderState, sample: Uint8Array): boolean {
   st.decoder = dec
   st.codec = codec
   return true
+}
+
+/**
+ * 探测这路画面能不能硬件解码，结果报给面板。
+ *
+ * `isConfigSupported` 只能回答「这个配置能不能开」：`prefer-hardware` 是提示
+ * 而不是保证，Chrome 在没硬解时照样返回 supported=true。所以只有
+ * 「连偏硬件的配置都不支持」才是确定的软解结论，其余交给界面上的运行中判据
+ * （fps 上不去 + 解码延迟上升）去提示。
+ */
+function probeDecode(base: Record<string, unknown>) {
+  const anyVD = VD as any
+  if (!anyVD || typeof anyVD.isConfigSupported !== 'function') return
+  void anyVD.isConfigSupported({ ...base, hardwareAcceleration: 'prefer-hardware' })
+    .then((hw: any) => {
+      if (hw?.supported) {
+        postOnce('decode-support', { type: 'decode-support', hardware: true, software: false })
+        return
+      }
+      return anyVD.isConfigSupported({ ...base, hardwareAcceleration: 'prefer-software' })
+        .then((sw: any) => postOnce('decode-support', {
+          type: 'decode-support', hardware: false, software: !!sw?.supported,
+        }))
+    })
+    .catch(() => {
+      // 探测本身失败不影响解码，面板上没有结论就不显示。
+    })
 }
 
 /** 关掉解码器，下一次 ensureDecoder 会按新的关键帧重新配。 */
