@@ -50,7 +50,7 @@ func Load() Config {
 		PerfCert:        env("DESKGW_PERF_CERT", ""),
 		PerfKey:         env("DESKGW_PERF_KEY", ""),
 		PerfIdentity:    env("DESKGW_PERF_IDENTITY", ""),
-		PerfWTListen:    env("DESKGW_PERF_WT_LISTEN", "0.0.0.0:4434"),
+		PerfWTListen:    env("DESKGW_PERF_WT_LISTEN", ""),
 		PerfWTCert:      env("DESKGW_PERF_WT_CERT", ""),
 		PerfWTKey:       env("DESKGW_PERF_WT_KEY", ""),
 	}

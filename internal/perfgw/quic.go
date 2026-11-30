@@ -287,7 +287,11 @@ func New(cfg config.Config) (*Server, error) {
 		stop: make(chan struct{}), conns: map[uint32]*hostConn{},
 	}
 	// WebTransport 只用于浏览器侧的连通性验证（另一个 UDP 端口、另一张短命
-	// 证书），起不来不影响被控端接入，所以这里降级成警告。
+	// 证书）。**默认不启用**：它没有会话、没有登录，开着就是一个谁都能握手的
+	// 回显口，没必要常驻。要测试时在 UCI 里填 perf_wt_listen 再重启。
+	if cfg.PerfWTListen == "" {
+		return srv, nil
+	}
 	if wts, werr := newWTServer(cfg); werr != nil {
 		log.Printf("警告: WebTransport 验证端点未启动（%s）: %v", cfg.PerfWTListen, werr)
 	} else {

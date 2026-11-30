@@ -32,7 +32,9 @@ start_service() {
 	config_get perf_identity main perf_identity '/etc/deskgw/perf_identity'
 	# 浏览器侧的 WebTransport 验证端点：独立 UDP 端口 + 13 天有效期的证书。
 	# 关掉就是空串（网关会跳过这个监听，不影响被控端接入）。
-	config_get perf_wt_listen main perf_wt_listen '0.0.0.0:4434'
+	# WebTransport 诊断端点：默认关闭（空串）。需要在浏览器里测 WT 互通时
+	# 再填 0.0.0.0:4434，并确认防火墙上放行了这个 UDP 端口。
+	config_get perf_wt_listen main perf_wt_listen ''
 	config_get_bool perf_udp_tune main perf_udp_tune 1
 	config_get perf_udp_buf_mb main perf_udp_buf_mb '8'
 
