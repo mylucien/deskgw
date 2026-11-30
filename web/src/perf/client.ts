@@ -48,7 +48,13 @@ export interface PerfHandlers {
    */
   onBacklog?: (ms: number) => void
   onError?: (kind: string, message: string) => void
-  onEnded?: (reason: string) => void
+  /**
+   * 会话结束。`kind` 区分「谁结束的」：
+   * - `host`：被控端主动结束（用户踢人、换控制码），重连没有意义；
+   * - `lost`：链路断了（被控端进程重启、解锁/切桌面时它自己重连、网络抖动），
+   *   短暂等待后重连通常就能接上，界面据此自动重试。
+   */
+  onEnded?: (reason: string, kind?: 'host' | 'lost') => void
   onFatal?: (message: string) => void
 }
 
@@ -84,8 +90,15 @@ const SHUTDOWN_GRACE_MS = 300
  * 按字符数限会在中文上超出一倍多。
  */
 export const MAX_CLIPBOARD_BYTES = 1_500_000
-/** Worker 启动前最多攒多少个视频块（控制/大块通道的块一律不丢）。 */
-const VIDEO_BACKLOG = 32
+/**
+ * Worker 启动前最多攒多少个视频块（控制/大块通道的块一律不丢）。
+ *
+ * 一帧按 64KiB 切块，1080p 关键帧通常十几到三十几块，4K 或高画质能到上百块。
+ * 原来限 32 块，正好把关键帧截断在下半截：Worker 收到的是一条永远收不齐的
+ * 流，得等 3 秒清理才重来，于是「点进性能模式要等好几秒才出画面」。这个窗口
+ * 只有 Worker 启动前后的几毫秒，放宽到 512 块（32MiB 上限）不会积压。
+ */
+const VIDEO_BACKLOG = 512
 
 /** 按 UTF-8 字节截断，避开被切开的半个字符。返回是否发生了截断。 */
 export function clipClipboard(text: string): { text: string; clipped: boolean } {
@@ -243,7 +256,8 @@ export function connectPerf(wsPath: string, hostId: number, h: PerfHandlers, dis
           settle(() => h.onFatal?.(m.message || '会话失败'))
           break
         case 'ended':
-          settle(() => h.onEnded?.(m.reason || ''))
+          // Worker 只在收到被控端的 bye 时发这个：对方明确结束了会话。
+          settle(() => h.onEnded?.(m.reason || '', 'host'))
           break
       }
     }
@@ -279,7 +293,11 @@ export function connectPerf(wsPath: string, hostId: number, h: PerfHandlers, dis
       } else if (m.type === 'error') {
         settle(() => h.onError?.(m.kind || 'serverError', m.message || '连接失败'))
       } else if (m.type === 'ended') {
-        settle(() => h.onEnded?.(m.reason || ''))
+        // 网关判断的结束原因里，只有链路断掉这一类值得重连：被控端进程重启、
+        // 解锁或切桌面时它自己重连、网络抖一下。被踢、换控制码重连只会被拒。
+        const reason = String(m.reason || '')
+        const transient = reason === '控制通道断开' || reason === '写入被控端失败' || reason === '写入浏览器失败'
+        settle(() => h.onEnded?.(reason, transient ? 'lost' : 'host'))
       } else if (m.type === 'stats' && typeof m.backlogMs === 'number') {
         // 网关只在自己的写队列开始堆东西时发这条，用来给面板一个「积压了
         // 多久」的绝对值，不用回路由器翻日志。
@@ -306,7 +324,9 @@ export function connectPerf(wsPath: string, hostId: number, h: PerfHandlers, dis
     if (!settled) {
       if (ready) {
         settled = true
-        h.onEnded?.('连接已关闭')
+        // 连上之后被关掉：链路断了（被控端解锁后重连、进程重启、网络切换）。
+        // 和「被控端明确结束会话」区分开，界面才好决定要不要自动重连。
+        h.onEnded?.('连接已关闭', 'lost')
       } else {
         settled = true
         // 到这一步连接已经被拒或中断。升级前的拒绝（票据失效、主机已删）
@@ -339,7 +359,7 @@ export function connectPerf(wsPath: string, hostId: number, h: PerfHandlers, dis
     // 后台标签页的定时器会被浏览器压到一分钟甚至冻结，恢复后的第一拍不能
     // 当成链路中断，否则切回来就误报「网络中断」。
     if (gap <= BEAT_MS * 2 && now - lastInbound > SILENCE_MS) {
-      settle(() => h.onEnded?.('网络中断（长时间没有收到数据）'))
+      settle(() => h.onEnded?.('网络中断（长时间没有收到数据）', 'lost'))
       return
     }
     ws.send(JSON.stringify({ type: 'ping' }))
