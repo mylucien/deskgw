@@ -43,19 +43,21 @@ const (
 	// 既能摊平内存峰值，也不至于把 WebSocket 消息发得过碎。
 	downChunk = 64 << 10
 
-	// 写队列的字节上限（4.10）：超过之后视频丢帧，控制通道断开会话。
+	// 写队列的字节上限（4.10）：这只是内存兜底，不是拥塞控制。
 	//
-	// 这个数只是兜底。真正决定丢不丢帧的是下面按「积压时长」算的阈值。
-	// 原来这里是 32MiB，8Mbps 下相当于 32 秒——队列能堆这么久，等链路恢复
-	// 后浏览器拿到的是一串早就过期的画面，看起来就是「卡一下、之后一直慢
-	// 半拍」。2MiB 在同样的码率下约 2 秒，配合时长阈值已经足够宽。
-	queueBytes = 2 << 20
+	// 曾经压到 2MiB 并按 200ms 积压整帧丢弃（0.3.42），结果在慢链路上成了
+	// 灾难：一帧还在写、下一帧进来就已经「超时」，于是几乎每一帧都被丢；
+	// 而关键帧最大、写它最久，被丢的概率最高——浏览器永远等不到可解的帧，
+	// 画面冻住，紧接着被控端 Ack 超时断开，用户看到的是「卡住、然后掉线」。
+	// 网关只搬密文，不知道哪帧能丢哪帧不能，就不该做这个决定：慢链路宁可
+	// 多等一会儿（延迟变大），也不要丢成黑屏。真正的降码率交给被控端自己
+	// 的自适应，以及浏览器侧的 Report / RTT。
+	queueBytes = 8 << 20
 	queueItems = 1024
 
-	// videoBacklogLimit 是画面在队列里能停留的上限。超过就整帧丢掉，让浏览
-	// 器跳过这段并请求关键帧。200ms 大约是 12 帧（60fps）的存储量，正好是
-	// 「还能感觉不到」与「已经开始慢半拍」的分界。
-	videoBacklogLimit = 200 * time.Millisecond
+	// videoBacklogLimit 是「已经明显堵死」的兜底线：队列里的画面按实测写出
+	// 速率要排 2 秒以上才考虑丢。正常抖动、一帧大关键帧都碰不到这个值。
+	videoBacklogLimit = 2 * time.Second
 
 	// urgentQueueItems 是控制消息独立队列的容量。控制帧都很小（数据报、
 	// Pong、光标引用、剪贴板），128 条足够吸收一次突发。
@@ -75,11 +77,16 @@ const (
 	// rateWindow 是估算写出速率的最短统计窗口（见 sink.noteWritten）。
 	rateWindow = 250 * time.Millisecond
 
-	// videoDropLimit 是一帧都送不出去、持续多久之后断开整个会话。慢但还通
-	// 的链路不该被踢：只要中间有一帧成功，计时就清零（见 forward）。原来写
-	// 10 秒，4G 上偶尔一阵抖动就会把会话踢掉，浏览器只好重连，看起来就是
-	// 「一直在重连」。
-	videoDropLimit = 60 * time.Second
+	// videoDropLimit 已经不用于断会话，只用来决定「一直丢帧」的告警频率。
+	// 慢但还通的链路不该被踢：踢掉就是用户看到的「不断重连」，而被控端本来
+	// 会自己降码率，多等一会儿往往就恢复。
+	videoDropLimit = 30 * time.Second
+
+	// dropDrainMax 是放弃一帧时最多陪它读掉多少字节；dropDrainIdle 是这种
+	// 读法的单次等待上限。给得比单帧上限还宽：半路 CancelRead 会让被控端把
+	// 同一帧改走中继重发一遍，比多读几 MB 更贵。
+	dropDrainMax  = 8 << 20
+	dropDrainIdle = 10 * time.Second
 
 	// datagramMax 是单个会话数据报的上限，含 9 字节会话头（4.9）。
 	datagramMax = 1000
@@ -97,11 +104,6 @@ const (
 	streamIdle = 30 * time.Second
 	// writeTimeout 是单次 WebSocket 写入与单次 QUIC 写入的上限。
 	writeTimeout = 30 * time.Second
-
-	// dropDrainMax 是放弃一帧时最多陪它读掉多少字节；dropDrainIdle 是这种
-	// 读法的单次等待上限。剩下的直接取消读取，不值得为一条垃圾流耗在这。
-	dropDrainMax  = 1 << 20
-	dropDrainIdle = 5 * time.Second
 )
 
 var (
@@ -198,10 +200,10 @@ func (s *sink) push(f outFrame, droppable bool) bool {
 		s.mu.Unlock()
 		return false
 	}
-	// 视频先看积压时长：字节上限只是兜底，2MiB 在 8Mbps 下也要 2 秒才塞满，
-	// 等塞满再丢，浏览器早已攒了一堆过期画面。丢整帧而不是丢半帧，浏览器
-	// 靠 streamDrop 清掉组装状态。
-	if droppable && s.backlogLocked() > videoBacklogLimit {
+	// 视频先看积压时长，但只在「队列里确实还堆着东西」时才考虑丢：
+	// 队列空的这一刻进来的帧一定是新画面（很可能就是刚请求的关键帧），
+	// 无论多大都得放行，否则大关键帧永远进不来，浏览器就只能一直黑着。
+	if droppable && s.bytes >= downChunk && s.backlogLocked() > videoBacklogLimit {
 		s.mu.Unlock()
 		return false
 	}
@@ -211,7 +213,9 @@ func (s *sink) push(f outFrame, droppable bool) bool {
 	if f.urgent {
 		limit, used = urgentQueueBytes, s.urgentBytes
 	}
-	if used+len(f.data) > limit {
+	// used == 0 时无条件放行：保证任何一帧都有机会写出去。单帧超过队列上限
+	// 的情况只可能是超大关键帧，把它拒掉等于把画面永久卡死。
+	if used > 0 && used+len(f.data) > limit {
 		s.mu.Unlock()
 		if droppable {
 			return false
@@ -857,17 +861,26 @@ func (r *relay) upDatagram(kind uint8, sealed []byte) error {
 	return nil
 }
 
-// noteDrop 记录一次丢帧。持续丢超过 videoDropLimit 就结束会话：说明浏览器
-// 根本消费不动，继续转发只会白烧路由器。
+// noteDrop 记录一次丢帧。
+//
+// 这里**不结束会话**。一直丢帧说明链路确实不够快，但也能被控端自己降码率
+// 救回来；把会话踢掉只会让用户重连，然后在新会话里重复一遍同样的拥塞。
+// 只在连续丢了三分钟还没恢复时打一条日志，方便回看。
 func (r *relay) noteDrop() {
 	r.dropFrames.Add(1)
 	now := time.Now().UnixNano()
 	if r.dropSince.Load() == 0 {
 		r.dropSince.CompareAndSwap(0, now)
+		return
 	}
-	if first := r.dropSince.Load(); first != 0 && now-first > int64(videoDropLimit) {
-		r.stop("视频持续拥塞")
+	first := r.dropSince.Load()
+	if first == 0 || now-first < int64(videoDropLimit) {
+		return
 	}
+	// 每个窗口最多提醒一次，别把日志刷满。
+	r.dropSince.Store(now)
+	log.Printf("性能模式：会话 %d 连续丢帧超过 %s（已丢 %d 帧），链路可能持续不够",
+		r.sid, videoDropLimit, r.dropFrames.Load())
 }
 
 // drainStream 把一条被放弃的流读到结尾，只丢字节不转发。

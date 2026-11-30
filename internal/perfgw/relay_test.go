@@ -113,17 +113,21 @@ func TestPushQueueLimits(t *testing.T) {
 	}
 }
 
-// TestBacklogDropsVideo 长队列按「积压时长」丢帧，而不是等 2MiB 塞满。
+// TestBacklogDropsVideo 只有真的堵死（积压超过 videoBacklogLimit）才丢帧。
 //
-// 这是这次改动的核心：8Mbps 下 2MiB 也要 2 秒才塞满，等塞满再丢，浏览器
-// 早就攒了一堆过期画面。
+// 阈值曾经是 200ms，慢链路上几乎每帧都超、连关键帧都被丢，画面直接冻死。
+// 现在 1 秒积压照收，4 秒才算堵死。
 func TestBacklogDropsVideo(t *testing.T) {
 	s := newSink(nil)
 	// 实测写出速率 1MiB/s 时，队列里 1MiB 就是 1 秒积压。
 	s.rate = 1 << 20
 	s.bytes = 1 << 20
+	if !s.push(outFrame{data: make([]byte, 1024)}, true) {
+		t.Fatal("积压 1 秒就丢帧，慢链路会被丢成黑屏")
+	}
+	s.bytes = 4 << 20
 	if s.push(outFrame{data: make([]byte, 1024)}, true) {
-		t.Fatal("积压 1 秒还接受视频帧")
+		t.Fatal("积压 4 秒还接受视频帧")
 	}
 	if s.err != nil {
 		t.Fatal("积压丢帧不应结束会话")
@@ -265,26 +269,21 @@ func TestUpRateLimit(t *testing.T) {
 	}
 }
 
-// TestNoteDropLimit 视频持续拥塞超过 videoDropLimit 才结束会话；慢但还通的
-// 链路（中间有一帧成功）不算，计时会被 forward 清零。
+// TestNoteDropLimit 连续丢帧超过 videoDropLimit 也不能结束会话：慢链路要被
+// 控端自己降码率救回来，踢掉只会变成「不断重连」。这里只验证会话没被停。
 func TestNoteDropLimit(t *testing.T) {
 	r := &relay{sink: newSink(nil)}
 	r.noteDrop()
-	select {
-	case <-r.sink.done:
-		t.Fatal("刚开始丢帧就断会话")
-	default:
-	}
 	// 把起点往前挪过阈值，模拟持续拥塞。
 	r.dropSince.Store(time.Now().Add(-videoDropLimit - time.Second).UnixNano())
 	r.noteDrop()
 	select {
 	case <-r.sink.done:
+		t.Fatal("持续丢帧不该结束会话")
 	default:
-		t.Fatal("持续拥塞超过阈值仍未断会话")
 	}
-	if r.endReason() != "视频持续拥塞" {
-		t.Fatalf("结束原因不对: %s", r.endReason())
+	if n := r.dropFrames.Load(); n != 2 {
+		t.Fatalf("丢帧计数不对: %d", n)
 	}
 }
 
