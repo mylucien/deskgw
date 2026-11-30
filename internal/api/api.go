@@ -44,7 +44,7 @@ const maxSessionsHard = 32
 const dummyHash = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
 // serverVersion 与 openwrt/Makefile 的 PKG_VERSION 保持一致，CI 会校验两者相同。
-const serverVersion = "0.3.40"
+const serverVersion = "0.3.41"
 
 // exportWriteTimeout 是审计导出每批写入的时限。客户端停止读取时，
 // 写操作会一直阻塞，handler 和数据库连接都释放不掉。
@@ -100,6 +100,7 @@ func New(db *sql.DB, mgr *auth.Manager, cfg config.Config, perf *perfgw.Server) 
 	// deskgw 部署在边缘、前面无反向代理；启用 RealIP 会让伪造头绕过登录限流与票据/令牌的 IP 绑定。
 	r.Use(s.securityHeaders)
 	r.Use(s.issueCSRF)
+	r.Use(s.bodyTimeout)
 
 	r.Get("/api/health", func(w http.ResponseWriter, r *http.Request) {
 		ok(w, map[string]any{
@@ -175,6 +176,34 @@ func New(db *sql.DB, mgr *auth.Manager, cfg config.Config, perf *perfgw.Server) 
 }
 
 // ---- 中间件 ---------------------------------------------------------------
+
+// bodyReadTimeout 是「读完整个请求体」的时限。http.Server 只配了 ReadHeaderTimeout：
+// 请求头读完之后的慢速请求体（每秒一个字节）不受任何约束，未登录的 /api/login
+// 也能这样长期占住连接与 goroutine。
+const bodyReadTimeout = 20 * time.Second
+
+// bodyTimeout 给带请求体的接口设读取截止时间，处理完清掉，不影响 keep-alive 上的下一个请求。
+// 文件上传（直传与分块）可能传很久；WebSocket 升级后是长连接；这两类跳过。
+func (s *Server) bodyTimeout(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body == nil || r.ContentLength == 0 || skipBodyTimeout(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		rc := http.NewResponseController(w)
+		if err := rc.SetReadDeadline(time.Now().Add(bodyReadTimeout)); err != nil {
+			// 底层连接不支持设截止时间，按原样放行。
+			next.ServeHTTP(w, r)
+			return
+		}
+		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func skipBodyTimeout(path string) bool {
+	return strings.HasPrefix(path, "/ws/") || strings.HasPrefix(path, "/api/files/upload")
+}
 
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -356,15 +385,27 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "invalid", "新密码至少 8 位")
 		return
 	}
-	u, hash, err := user.GetByUsername(s.db, sess.Username)
+	// 改密码同样要限速：拿到会话 Cookie 的人可以在这里无限次猜当前密码，
+	// 而 Argon2 只有两个并发槽，猜的同时也把 CPU 占满。复用登录的失败计数与锁定，
+	// 键单独起一个前缀，避免和登录的 ip|用户名 互相干扰。
+	key := "pw|" + strconv.FormatInt(sess.UserID, 10)
+	if s.auth.Locked(key) {
+		writeAudit(s, sess.UserID, "user.password_locked", sess.Username, "self", clientIP(r))
+		fail(w, http.StatusTooManyRequests, "locked", "尝试次数过多，请 10 分钟后再试")
+		return
+	}
+	u, hash, err := user.GetWithHash(s.db, sess.UserID)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	if !auth.VerifyPassword(hash, in.Old) {
+		s.auth.Fail(key)
+		writeAudit(s, u.ID, "user.password_failed", u.Username, "self", clientIP(r))
 		fail(w, http.StatusForbidden, "invalidCredentials", "当前密码不正确")
 		return
 	}
+	s.auth.Clear(key)
 	if err := user.SetPassword(s.db, u.ID, in.New); err != nil {
 		fail(w, http.StatusBadRequest, "invalid", err.Error())
 		return

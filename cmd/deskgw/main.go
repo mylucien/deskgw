@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -145,6 +146,9 @@ func run(cfg config.Config) error {
 	if err != nil {
 		return fmt.Errorf("监听 %s: %w", cfg.Listen, err)
 	}
+	// 限制同时打开的连接数：路由器内存有限，还在 TLS 握手中的连接同样占着 fd 与缓冲。
+	// 超出后 Accept 阻塞，多出来的连接留在内核 backlog 里，等前面的关闭或超时被丢弃。
+	ln = newLimitListener(ln, maxConns)
 	errCh := make(chan error, 2)
 	go func() {
 		log.Printf("deskgw HTTPS 已启动: https://%s", cfg.Listen)
@@ -369,4 +373,43 @@ func certFingerprint(path string) (string, error) {
 func fileExists(p string) bool {
 	info, err := os.Stat(p)
 	return err == nil && info.Size() > 0
+}
+
+// maxConns 是同时在册的 TCP 连接上限。家用路由器内存只有百来 MB，
+// 每个连接（含还在 TLS 握手中的）都占 fd 与读写缓冲；不设上限时，
+// 一批半开连接就能把进程顶到 OOM 或 fd 耗尽，正常用户反而连不进来。
+const maxConns = 256
+
+// limitListener 用信号量限制 Accept 的并发数：满了就阻塞在这里，
+// 新连接留在内核 backlog 里，等前面的关闭（或客户端自己超时）再放进来。
+type limitListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+func newLimitListener(ln net.Listener, n int) net.Listener {
+	return &limitListener{Listener: ln, sem: make(chan struct{}, n)}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	l.sem <- struct{}{}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limitConn{Conn: c, release: func() { <-l.sem }}, nil
+}
+
+// limitConn 只在首次 Close 时归还名额：http.Server 与上层可能重复关闭同一条连接，
+// 重复归还会把信号量下溢成负数，容量的语义就废了。
+type limitConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limitConn) Close() error {
+	c.once.Do(c.release)
+	return c.Conn.Close()
 }

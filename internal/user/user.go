@@ -91,6 +91,22 @@ func GetByUsername(db *sql.DB, username string) (User, string, error) {
 	return u, hash, nil
 }
 
+// GetWithHash 按 ID 查询用户，同时返回密码哈希。
+// 校验「当前密码」必须走这里而不是 GetByUsername：会话里缓存的是登录时的用户名，
+// 管理员改名后旧名字可能被另一个账号占用，按名字查会把别人的口令当成本人的来比对。
+func GetWithHash(db *sql.DB, id int64) (User, string, error) {
+	u, err := scanUser(db.QueryRow(`SELECT `+columns+` FROM users WHERE id = ?`, id))
+	if err != nil {
+		return u, "", err
+	}
+	var hash string
+	if err := db.QueryRow(`SELECT pass_hash FROM users WHERE id = ?`, id).Scan(&hash); err != nil {
+		return u, "", err
+	}
+	u.HostIDs, err = grants(db, id)
+	return u, hash, err
+}
+
 func grants(db *sql.DB, userID int64) ([]int64, error) {
 	rows, err := db.Query(`SELECT host_id FROM user_hosts WHERE user_id = ? ORDER BY host_id`, userID)
 	if err != nil {
