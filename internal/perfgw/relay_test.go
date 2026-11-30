@@ -154,6 +154,24 @@ func TestBacklogUnknownRate(t *testing.T) {
 	}
 }
 
+// TestUrgentQueueSeparateBudget 两条队列的字节额度分开算：剪贴板单条就有
+// 2MiB，和视频共用一个额度时，一条大剪贴板会把会话直接判死。
+func TestUrgentQueueSeparateBudget(t *testing.T) {
+	s := newSink(nil)
+	if !s.push(outFrame{data: make([]byte, queueBytes)}, true) {
+		t.Fatal("视频应当入队")
+	}
+	if s.push(outFrame{data: make([]byte, 1)}, true) {
+		t.Fatal("视频队列已满还接受视频帧")
+	}
+	if !s.push(outFrame{data: make([]byte, 2<<20), urgent: true}, false) {
+		t.Fatal("视频占满时大剪贴板被拒")
+	}
+	if s.err != nil {
+		t.Fatalf("大剪贴板不该结束会话: %v", s.err)
+	}
+}
+
 // TestDiscardReleasesBuffer 放弃一条已入队的消息要同时归还名额与缓冲，
 // 否则会话结束时丢弃的视频块永远回不到池子里。
 func TestDiscardReleasesBuffer(t *testing.T) {

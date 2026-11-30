@@ -45,9 +45,10 @@ const (
 
 	// 写队列的字节上限（4.10）：超过之后视频丢帧，控制通道断开会话。
 	//
-	// 这个数只是兜底。真正决定丢不丢帧的是下面按「积压时长」算的阈值：
-	// 32MiB 在 8Mbps 下相当于 32 秒，队列能堆这么久，等链路恢复后浏览器
-	// 拿到的是一串早就过期的画面，看起来就是「卡一下、之后一直慢半拍」。
+	// 这个数只是兜底。真正决定丢不丢帧的是下面按「积压时长」算的阈值。
+	// 原来这里是 32MiB，8Mbps 下相当于 32 秒——队列能堆这么久，等链路恢复
+	// 后浏览器拿到的是一串早就过期的画面，看起来就是「卡一下、之后一直慢
+	// 半拍」。2MiB 在同样的码率下约 2 秒，配合时长阈值已经足够宽。
 	queueBytes = 2 << 20
 	queueItems = 1024
 
@@ -59,6 +60,11 @@ const (
 	// urgentQueueItems 是控制消息独立队列的容量。控制帧都很小（数据报、
 	// Pong、光标引用、剪贴板），128 条足够吸收一次突发。
 	urgentQueueItems = 128
+
+	// urgentQueueBytes 是控制队列自己的字节上限。必须和视频分开算：剪贴板
+	// 单条上限就是 2MiB，和视频共用一个 2MiB 的额度时，一条大剪贴板会直接
+	// 判队列满、把整个会话结束掉。
+	urgentQueueBytes = 4 << 20
 
 	// backlogReportEvery 是积压统计上报给浏览器面板的最小间隔。只在真有积压
 	// 时发，正常状态一条消息都不多。
@@ -131,10 +137,14 @@ type sink struct {
 	done   chan struct{}
 	once   sync.Once
 
-	mu     sync.Mutex
-	bytes  int
-	err    error
-	reason string
+	mu sync.Mutex
+	// bytes 只统计视频帧：积压时长按它算，控制消息不该混进这个数字。
+	bytes int
+	// urgentBytes 单独统计控制队列。剪贴板一条就能有 2MiB，和视频共用额度
+	// 会互相挤爆。
+	urgentBytes int
+	err         error
+	reason      string
 
 	// 写出速率的指数滑动平均（字节/秒），用来把「积压字节数」换算成时长。
 	// 路由器的出口带宽未知也不必知道：浏览器实际吃掉多少，这里就测多少。
@@ -172,13 +182,20 @@ func (s *sink) push(f outFrame, droppable bool) bool {
 		s.mu.Unlock()
 		return false
 	}
-	// 视频先看积压时长：字节上限只是兜底，链路一慢，32MiB 的余量就变成
-	// 几十秒的延迟。丢整帧而不是丢半帧，浏览器靠 streamDrop 清掉组装状态。
+	// 视频先看积压时长：字节上限只是兜底，2MiB 在 8Mbps 下也要 2 秒才塞满，
+	// 等塞满再丢，浏览器早已攒了一堆过期画面。丢整帧而不是丢半帧，浏览器
+	// 靠 streamDrop 清掉组装状态。
 	if droppable && s.backlogLocked() > videoBacklogLimit {
 		s.mu.Unlock()
 		return false
 	}
-	if s.bytes+len(f.data) > queueBytes {
+	// 两条队列的额度分开算：控制消息里最大的是剪贴板（单条 2MiB），
+	// 和视频共用 2MiB 额度时，一条大剪贴板就会把会话判死。
+	limit, used := queueBytes, s.bytes
+	if f.urgent {
+		limit, used = urgentQueueBytes, s.urgentBytes
+	}
+	if used+len(f.data) > limit {
 		s.mu.Unlock()
 		if droppable {
 			return false
@@ -186,7 +203,11 @@ func (s *sink) push(f outFrame, droppable bool) bool {
 		s.fail(errQueueFull)
 		return false
 	}
-	s.bytes += len(f.data)
+	if f.urgent {
+		s.urgentBytes += len(f.data)
+	} else {
+		s.bytes += len(f.data)
+	}
 	s.mu.Unlock()
 
 	ch := s.out
@@ -197,7 +218,7 @@ func (s *sink) push(f outFrame, droppable bool) bool {
 	case ch <- f:
 		return true
 	default:
-		s.release(len(f.data))
+		s.release(f)
 		if droppable {
 			return false
 		}
@@ -206,9 +227,13 @@ func (s *sink) push(f outFrame, droppable bool) bool {
 	}
 }
 
-func (s *sink) release(n int) {
+func (s *sink) release(f outFrame) {
 	s.mu.Lock()
-	s.bytes -= n
+	if f.urgent {
+		s.urgentBytes -= len(f.data)
+	} else {
+		s.bytes -= len(f.data)
+	}
 	s.mu.Unlock()
 }
 
@@ -311,7 +336,7 @@ func (s *sink) drainAfterStop() {
 
 // discard 放弃一条已经入队的消息，把名额与缓冲还回去。
 func (s *sink) discard(f outFrame) {
-	s.release(len(f.data))
+	s.release(f)
 	if f.recycle != nil {
 		f.recycle()
 	}
@@ -365,7 +390,7 @@ func (s *sink) write(f outFrame) bool {
 	if err == nil {
 		s.noteWritten(len(f.data))
 	}
-	s.release(len(f.data))
+	s.release(f)
 	if err != nil {
 		s.fail(err)
 		return false
