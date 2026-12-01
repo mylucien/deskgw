@@ -588,6 +588,11 @@ node out.mjs
   {serverCertificateHashes:[{algorithm:"sha-256", value: <哈希字节>}]})`。注意端口要显式
   写出来（和页面的 8443 不是一个端口），`CheckOrigin` 在这个端点上放行所有来源——它只
   回显请求方自己发的字节，不读任何本地状态。
+- **页面 CSP 要放行这个端口（0.3.53 起）**：页面的 `connect-src` 原本只有 `'self'`，
+  而 WT 端点与页面不同端口，对浏览器就是另一个 origin，握手还没发出去就被拦下，控制台
+  只留一句 `Refused to connect ... violates the document's Content Security Policy`。
+  现在网关按请求的 `Host` 额外放行 `https://<主机>:<WT 端口>`；端点关闭时这条不加，
+  仍然是 `'self'`。经由会改写 `Host` 的反向代理访问时，这条规则要跟着代理解析后的主机名。
 - **结果怎么读**：先看 `ready` 是否在 8 秒内完成（证书被拒、UDP 被封、draft 不匹配都会
   卡在这里），再看一批数据报的回显比例（WebTransport 里最要紧的一条路：Ping/Ack/Lost 都走
   不可靠通道；丢一两个是正常的，所以报的是丢包率而不是一次超时就判失败），最后是
