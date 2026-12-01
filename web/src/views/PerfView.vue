@@ -173,11 +173,6 @@
           <button :class="{ on: jitter === 'smooth' }" title="按采集时间匀速出帧，约增加 2 帧延迟，画面更平稳"
             @click="setJitter('smooth')">平滑</button>
         </div>
-        <p class="p-note">
-          {{ jitter === 'smooth'
-            ? '按采集时间匀速出帧：无线网络下更平稳，代价为增加 30–80ms 延迟。'
-            : '解码后立即上屏：延迟最低；画面不连续时改用「平滑」。' }}
-        </p>
 
         <div class="p-div">画面适配</div>
         <div class="seg">
@@ -186,11 +181,6 @@
           <button :class="{ on: fitMode === 'fit' }" title="等比放大铺满显示区，文字经插值后略模糊"
             @click="setFit('fit')">适应窗口</button>
         </div>
-        <p class="p-note">
-          {{ fitMode === 'fit'
-            ? '等比放大铺满显示区：文字经插值渲染，清晰度低于原始像素。'
-            : '按原始像素 1:1 显示：不做重采样，清晰度最高；屏幕大于画面时四周留黑边。' }}
-        </p>
 
         <div class="p-div">按键模式</div>
         <div class="seg">
@@ -222,13 +212,6 @@
       <p v-if="touchDevice && keyMode === 'text'" class="p-note">
         触屏设备点击画面不会唤起输入法；需要输入时请使用上方「键盘」按钮。
       </p>
-      <!-- UAC 是黑屏时最容易被当成「画面坏了」的一处，而且黑屏期间不报错也断不了线：
-           被控端得是系统服务安装才打得开安全桌面，这里直接把前提写在面板里。 -->
-      <p v-if="state === 'ready'" class="p-note">
-        UAC 授权框或锁屏不可见时：被控端须以「为所有用户安装」方式安装为系统服务；
-        「仅为我安装」与便携版在该状态下仅显示黑屏。
-      </p>
-
       <!-- 顶栏隐藏后，导航与账号入口都在这儿。 -->
       <div class="p-div">传输诊断</div>
       <div class="seg seg1">

@@ -7,6 +7,9 @@
 
 import { get } from '../api'
 
+/** 网关的 connect-src 没放行 WT 端口时给的结论，比浏览器原文可操作。 */
+const CSP_HINT = '浏览器安全策略（CSP）拦下了该端口：网关未在 connect-src 中放行 WebTransport 端点，需 0.3.53 及以上版本'
+
 interface WTHashes {
   enabled: boolean
   port?: number
@@ -49,6 +52,14 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
 }
 
 /**
+ * 被 CSP 拦下的特征是浏览器原始报错里带 Content Security Policy：这时根本没发出
+ * 握手，报「握手未完成」会指错方向，要单独说清楚是网关没放行这个端口。
+ */
+function cspBlocked(e: any): boolean {
+  return /content security policy/i.test(String((e && e.message) || e || ''))
+}
+
+/**
  * 连一次、发几个数据报、再走一遍双向流，然后关掉。
  *
  * 数据报是 WebTransport 里最要紧的一条路：Ping/Ack/Lost 都走不可靠通道，它不通
@@ -79,6 +90,7 @@ export async function probeWebTransport(host: string): Promise<WTProbe> {
   try {
     wt = new Ctor(url, { serverCertificateHashes: [{ algorithm: 'sha-256', value: fromBase64(h.value) }] })
   } catch (e: any) {
+    if (cspBlocked(e)) return { ok: false, error: CSP_HINT }
     return { ok: false, error: '创建 WebTransport 会话失败：' + (e?.message || String(e)) }
   }
 
@@ -87,6 +99,7 @@ export async function probeWebTransport(host: string): Promise<WTProbe> {
     await withTimeout(wt.ready as Promise<void>, 8000, '建立会话')
   } catch (e: any) {
     try { wt.close() } catch { /* 已经关了 */ }
+    if (cspBlocked(e)) return { ok: false, error: CSP_HINT }
     return { ok: false, error: '握手未完成：' + (e?.message || String(e)) }
   }
 

@@ -44,7 +44,7 @@ const maxSessionsHard = 32
 const dummyHash = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
 // serverVersion 与 openwrt/Makefile 的 PKG_VERSION 保持一致，CI 会校验两者相同。
-const serverVersion = "0.3.52"
+const serverVersion = "0.3.53"
 
 // exportWriteTimeout 是审计导出每批写入的时限。客户端停止读取时，
 // 写操作会一直阻塞，handler 和数据库连接都释放不掉。
@@ -216,12 +216,54 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Deskgw-Version", serverVersion)
 		h.Set("Content-Security-Policy",
 			// wasm-unsafe-eval 是编译 WebAssembly 所需的最小授权（不允许 JS eval）；
-			// connect-src 只允许同源，WebSocket 与 REST 都走当前源。
+			// connect-src 以同源为主，WebSocket 与 REST 都走当前源。
 			"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "+
-				"img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "+
+				"img-src 'self' data: blob:; font-src 'self' data:; connect-src "+s.connectSrc(r.Host)+"; "+
 				"worker-src 'self' blob:; frame-ancestors 'none'")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// connectSrc 给出 connect-src 的取值。WebTransport 验证端点在另一个 UDP 端口上，
+// 对浏览器而言它与页面不是同源，'self' 盖不到——不放行的话连握手都发不出去，
+// 控制台只会留一句「Refused to connect ... violates the document's Content
+// Security Policy」。开启该端点时把它的 origin 加进来，关闭时不加，保持最小授权。
+func (s *Server) connectSrc(reqHost string) string {
+	if s.perf == nil {
+		return "'self'"
+	}
+	if origin := wtOrigin(reqHost, s.perf.WTListen()); origin != "" {
+		return "'self' " + origin
+	}
+	return "'self'"
+}
+
+// wtOrigin 由请求的 Host 与 WT 监听地址算出页面要连的那个 origin；
+// 端点没开、端口解析不出来或与页面同源时返回空。
+func wtOrigin(reqHost, listen string) string {
+	_, port, err := net.SplitHostPort(listen)
+	if err != nil || port == "" {
+		return ""
+	}
+	host := reqHost
+	if h, p, herr := net.SplitHostPort(reqHost); herr == nil {
+		if p == port {
+			// 同端口就是同源，'self' 已经覆盖。
+			return ""
+		}
+		host = h
+	} else if strings.HasPrefix(reqHost, "[") && strings.HasSuffix(reqHost, "]") {
+		host = reqHost[1 : len(reqHost)-1]
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
+	}
+	if strings.Contains(host, ":") {
+		// IPv6 字面量在 origin 里要带方括号。
+		host = "[" + host + "]"
+	}
+	return "https://" + host + ":" + port
 }
 
 // issueCSRF 使用双提交 Cookie：Cookie 非 HttpOnly，写操作要求同值请求头。
